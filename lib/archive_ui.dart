@@ -2,6 +2,7 @@ import 'error_text.dart';
 import 'clean_image.dart' show withRedditOriginals;
 import 'package:flutter/material.dart';
 import 'archive.dart';
+import 'public_sources.dart';
 import 'models.dart';
 
 /// Image that, for archive posts, lazily checks availability (original -> preview -> thumbnail -> Wayback) and shows
@@ -229,8 +230,10 @@ class DeepStatusPanel extends StatelessWidget {
         final anyPosts = all.isNotEmpty || st.any((s) => (s.count ?? 0) > 0);
         final working = st.where((s) => s.ok && (s.count ?? 0) > 0).length;
         final sourcesTitle = st.isEmpty ? '' : sourcesSummary(st, anyPosts);
+        final liveOff = st.any(isLiveBlockedStatus);
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           if (bulk) const LinearProgressIndicator(),
+          if (liveOff) LiveBlockedNote(onTryAgain: onRetry),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 4, 0),
             child: Row(children: [
@@ -303,9 +306,53 @@ class DeepStatusPanel extends StatelessWidget {
   }
 }
 
+/// One calm line instead of a list of source errors when Reddit blocks live reads.
+class LiveBlockedNote extends StatelessWidget {
+  final VoidCallback? onTryAgain;
+  const LiveBlockedNote({super.key, this.onTryAgain});
+
+  static const text = 'Reddit is not letting apps read live posts right now, so these come from public archives. '
+      'The newest posts can be a few hours behind.';
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      key: const Key('live-blocked-note'),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: cs.surfaceContainerHighest.withValues(alpha: 0.6), borderRadius: BorderRadius.circular(12)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 4, 4),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(Icons.inventory_2_outlined, size: 18, color: cs.onSurfaceVariant),
+              const SizedBox(width: 10),
+              Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.35, color: cs.onSurfaceVariant))),
+            ]),
+            if (onTryAgain != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () {
+                    LiveGate.reset();
+                    Redlib.clearCooldown();
+                    onTryAgain!();
+                  },
+                  child: const Text('Try live again'),
+                ),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
 /// Friendly one-line reason for a source that did not answer.
 String friendlyError(String? e) {
   final t = (e ?? '').toLowerCase();
+  if (t == liveBlocked || t == livePaused) return 'blocked by Reddit for now, using archives';
   if (t.contains('429') || t.contains('rate')) return 'busy right now, will work later';
   if (t.contains('403') || t.contains('blocked')) return 'blocked from this network';
   if (t.contains('timed out') || t.contains('timeout')) return 'too slow to answer';

@@ -20,9 +20,10 @@ enum ArchiveProvider { pullpush, arcticShift }
 const archiveLabels = {ArchiveProvider.pullpush: 'PullPush', ArchiveProvider.arcticShift: 'Arctic Shift'};
 
 class ArchiveConfig {
-  static final order = ValueNotifier<List<ArchiveProvider>>([ArchiveProvider.pullpush, ArchiveProvider.arcticShift]);
-  // PullPush now 429s all free API traffic, so it is off by default (still toggleable).
-  static final enabled = ValueNotifier<Set<ArchiveProvider>>({ArchiveProvider.arcticShift});
+  /// Arctic Shift first: it is the freshest archive. PullPush answers free traffic again (checked 2026-12-09)
+  /// and fills gaps, so it is on by default as the second source.
+  static final order = ValueNotifier<List<ArchiveProvider>>([ArchiveProvider.arcticShift, ArchiveProvider.pullpush]);
+  static final enabled = ValueNotifier<Set<ArchiveProvider>>({ArchiveProvider.arcticShift, ArchiveProvider.pullpush});
   /// Optional paid PullPush key; sent as a header only when set.
   static final pullpushKey = ValueNotifier<String>('');
 
@@ -44,6 +45,13 @@ class ArchiveConfig {
       if (enabled.value.isEmpty) enabled.value = {ArchiveProvider.arcticShift};
       await sp.setBool('ppOff132', true);
       await sp.setStringList('archEnabled', enabled.value.map((p) => p.name).toList());
+    }
+    // One-time migration (1.7.0): archives are the main source now, so both run, Arctic Shift first.
+    if (sp.getBool('archFirst170') != true) {
+      enabled.value = {...enabled.value, ArchiveProvider.arcticShift, ArchiveProvider.pullpush};
+      order.value = [ArchiveProvider.arcticShift, ...order.value.where((p) => p != ArchiveProvider.arcticShift)];
+      await sp.setBool('archFirst170', true);
+      await save();
     }
     pullpushKey.value = sp.getString('pullpushKey') ?? '';
   }
@@ -106,6 +114,24 @@ bool isLive(Post p) => p.raw['_hobee_live'] == true;
 bool isRemoved(Post p) {
   final r = p.raw;
   return r['removed_by_category'] != null || r['author'] == '[deleted]' || r['selftext'] == '[removed]' || r['selftext'] == '[deleted]';
+}
+
+/// One row for all live Reddit sources in the status list.
+const liveLabel = 'Live Reddit';
+/// Error tags for that row: every live source refused just now, or live is paused after an earlier refusal.
+const liveBlocked = 'live blocked', livePaused = 'live paused';
+
+bool isLiveBlockedStatus(ProviderStatus s) => s.provider == null && (s.error == liveBlocked || s.error == livePaused);
+
+/// Live sources (Reddit JSON, RSS, Redlib) shown as one row: the working one if any answered, otherwise a single
+/// calm "blocked" row whose detail keeps every source's raw reason.
+List<ProviderStatus> collapseLive(List<ProviderStatus> live) {
+  if (live.isEmpty) return live;
+  final ok = live.where((s) => s.ok).toList();
+  if (ok.isNotEmpty) return ok;
+  if (live.length == 1 && live.first.error == livePaused) return live;
+  final detail = live.map((s) => '${s.label}: ${s.error}${(s.detail ?? '').isEmpty || s.detail == s.error ? '' : '\n${s.detail}'}').join('\n\n');
+  return [ProviderStatus(null, name: liveLabel, error: liveBlocked, detail: detail)];
 }
 
 class Archive {
@@ -329,14 +355,14 @@ class Archive {
     // Live Reddit (OAuth when logged in, else the public JSON listing): marks posts still present
     // and covers very recent posts the archives haven't ingested yet.
     // Capped: a stalled Reddit/RSS/Redlib request must never keep the profile spinning.
-    final (liveIds, liveStatuses, liveDone) = await liveF.timeout(const Duration(seconds: 45),
-        onTimeout: () => (<String>{}, [const ProviderStatus(null, name: 'Reddit live', error: 'timed out', detail: 'No live listing in 45 s')], false));
-    statuses.addAll(liveStatuses);
+    final (liveIds, liveStatuses, liveDone) = await liveF.timeout(const Duration(seconds: 30),
+        onTimeout: () => (<String>{}, [const ProviderStatus(null, name: liveLabel, error: 'timed out', detail: 'No live listing in 30 s')], false));
+    statuses.addAll(collapseLive(liveStatuses));
     archiveStatus.value = statuses;
     final bad = statuses.where((s) => !s.ok).toList();
     archiveNote.value = bad.isEmpty ? null : bad.map((s) => '${s.label}: ${s.error}').join(' · ');
     if (providers.isNotEmpty && bad0 == providers.length && liveIds.isEmpty) {
-      throw ArchiveError('No archive reachable: ${archiveNote.value}');
+      throw ArchiveError('The archives are not answering right now. Give it a minute and tap Retry.');
     }
 
     final known = await Db.liveIds(source);
@@ -393,6 +419,11 @@ class Archive {
         rows = [for (final c in (j['data']['children'] as List)) if (c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
         next = j['data']['after'] as String?;
       } catch (_) {}
+    } else if (LiveGate.skip) {
+      // Reddit refused every live source a moment ago: don't wait on it again, the archives carry the page.
+      statuses.add(ProviderStatus(null, name: liveLabel, error: livePaused,
+          detail: 'Skipped. Reddit refused live requests; Hobee asks again after ${shortTime(LiveGate.until ?? DateTime.now())}.'));
+      return (<String>{}, statuses, false);
     } else {
       // 1) Reddit public JSON
       try {
@@ -434,6 +465,13 @@ class Archive {
         } catch (e) {
           statuses.add(ProviderStatus(null, name: 'Redlib', error: 'error', detail: '$e'));
         }
+      }
+    }
+    if (!logged) {
+      if (rows != null) {
+        LiveGate.markOk();
+      } else if (statuses.any((s) => !s.ok && LiveGate.isRefusal(s.error ?? ''))) {
+        LiveGate.markBlocked();
       }
     }
     if (rows == null) return (<String>{}, statuses, true);
@@ -574,6 +612,7 @@ class Archive {
 
   /// Public about.json: karma, adult profile flag, suspended. Null when Reddit blocks the read.
   static Future<({int post, int comment, int total, bool nsfw, bool suspended})?> about(String name) async {
+    if (!Auth.i.loggedIn && LiveGate.skip) return null;
     try {
       final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
       await _pace(u.host);
@@ -598,6 +637,7 @@ class Archive {
 
   /// Avatar from the public about.json; null when Reddit blocks or the user has none.
   static Future<String?> avatar(String name) async {
+    if (!Auth.i.loggedIn && LiveGate.skip) return null;
     try {
       final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
       await _pace(u.host);
@@ -618,9 +658,9 @@ class Archive {
     await _pace(u.host);
     final http.Response r;
     try {
-      r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 20));
+      r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
     } on TimeoutException {
-      throw _Unavailable('timed out', 'No response in 20 s from ${u.host}');
+      throw _Unavailable('timed out', 'No response in 10 s from ${u.host}');
     } catch (e) {
       throw _Unavailable('network error', '$e');
     }
@@ -772,14 +812,32 @@ class MediaCheck {
     }
     if (ok == null && unsure != null) return unsure;
     if (ok == null && cands.isEmpty) return key.startsWith('http') ? key : null;
-    // Wayback: try the original upload first, then the preview it was resized from.
-    for (final w in {if (item.url.startsWith('http')) item.url, if (key.startsWith('http')) key, ?item.preview}) {
+    // Wayback: the original upload first, then the preview it was resized from, each also without its
+    // query string and as the i.redd.it original (Wayback often saved a different size or signature).
+    for (final w in waybackCandidates([if (item.url.startsWith('http')) item.url, if (key.startsWith('http')) key, ?item.preview])) {
       if (ok != null) break;
       ok = await wayback(w);
     }
     if (ok == null) debugPrint('hobee: media gone for ${post.id} (${cands.length} candidates tried)');
     await writeCache(_cacheKey(key), ok ?? '');
     return ok;
+  }
+
+  /// Pure: the URLs worth asking the Wayback Machine about, most likely first, no duplicates, at most 5.
+  @visibleForTesting
+  static List<String> waybackCandidates(List<String> urls) {
+    final out = <String>[];
+    void add(String u) {
+      if (u.startsWith('http') && !out.contains(u)) out.add(u);
+    }
+    for (final u0 in urls) {
+      final u = unesc(u0);
+      add(u);
+      add(originalOf(u));
+      final bare = u.split('?').first;
+      add(bare);
+    }
+    return out.take(5).toList();
   }
 
   static List<String> _previews(Map d) {
@@ -846,13 +904,41 @@ class MediaCheck {
           .timeout(const Duration(seconds: 15));
       if (r.statusCode != 200) return null;
       final s = jsonDecode(r.body)['archived_snapshots']?['closest'];
-      if (s == null || s['available'] != true) return null;
+      if (s == null || s['available'] != true) return await _waybackCdx(url);
       // id_ suffix returns the raw archived bytes instead of the Wayback frame.
       final m = RegExp(r'^https?://web\.archive\.org/web/(\d+)/(.*)$').firstMatch('${s['url']}');
       return m == null ? '${s['url']}' : 'https://web.archive.org/web/${m.group(1)}id_/${m.group(2)}';
     } catch (_) {
       return null;
     }
+  }
+}
+
+/// The availability API only looks for one exact URL; the CDX index also finds captures of the same file
+/// with any query string (preview sizes, signatures). Returns the newest good capture, or null.
+Future<String?> _waybackCdx(String url) async {
+  try {
+    final bare = url.split('?').first.replaceFirst(RegExp(r'^https?://'), '');
+    final r = await http.get(Uri.https('web.archive.org', '/cdx/search/cdx', {
+      'url': bare, 'matchType': 'prefix', 'filter': 'statuscode:200', 'output': 'json', 'limit': '-1', 'fl': 'timestamp,original',
+    }), headers: {'User-Agent': _ua}).timeout(const Duration(seconds: 15));
+    if (r.statusCode != 200 || r.body.trim().isEmpty) return null;
+    return waybackFromCdx(r.body);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Pure: raw-bytes Wayback URL from a CDX JSON reply ([header, [timestamp, original], ...]), newest row wins.
+@visibleForTesting
+String? waybackFromCdx(String body) {
+  try {
+    final rows = (jsonDecode(body) as List).skip(1).whereType<List>().where((r) => r.length >= 2).toList();
+    if (rows.isEmpty) return null;
+    final r = rows.last;
+    return 'https://web.archive.org/web/${r[0]}id_/${r[1]}';
+  } catch (_) {
+    return null;
   }
 }
 

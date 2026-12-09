@@ -21,22 +21,30 @@ class PublicFail implements Exception {
 }
 
 class RedlibConfig {
-  /// Official list: github.com/redlib-org/redlib-instances (tested 2026-10-24; redlib.ducks.party served full HTML).
+  /// From github.com/redlib-org/redlib-instances (re-checked 2026-12-09). The 2026-10 list (ducks.party,
+  /// privacyredirect, artemislena, privadency) now serves bot checks or 403s to apps, so it was retired.
+  /// Mirrors come and go; Hobee tries a few, fails fast and then leans on the archives.
   static const defaults = [
+    'https://safereddit.com',
+    'https://redlib.catsarch.com',
+    'https://redlib.reallyaweso.me',
+    'https://redlib.r4fo.com',
+  ];
+  /// Mirrors from older builds that are known dead. A saved preference for one of these is reset.
+  static const retired = {
     'https://redlib.ducks.party',
     'https://redlib.privacyredirect.com',
     'https://red.artemislena.eu',
     'https://redlib.privadency.com',
-    'https://redlib.catsarch.com',
-    'https://safereddit.com',
-  ];
+  };
   static final preferred = ValueNotifier<String>(defaults.first);
   static final enabled = ValueNotifier<bool>(true);
   static final rssEnabled = ValueNotifier<bool>(true);
 
   static Future<void> load() async {
     final sp = await SharedPreferences.getInstance();
-    preferred.value = sp.getString('redlibInstance') ?? defaults.first;
+    final saved = (sp.getString('redlibInstance') ?? defaults.first).replaceAll(RegExp(r'/+$'), '');
+    preferred.value = retired.contains(saved) ? defaults.first : saved;
     enabled.value = sp.getBool('redlibOn') ?? true;
     rssEnabled.value = sp.getBool('rssOn') ?? true;
   }
@@ -54,6 +62,59 @@ class RedlibConfig {
   }
 }
 
+/// Remembers that live Reddit (JSON, RSS and the Redlib mirrors) refused Hobee, so the next pages skip it
+/// instead of waiting on requests that will fail again. Checked again after [pause], or when you ask.
+class LiveGate {
+  static const pause = Duration(minutes: 20);
+  static DateTime? _until;
+  /// True while live Reddit is being skipped. The status panel listens to this.
+  static final blocked = ValueNotifier<bool>(false);
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
+
+  static bool get skip {
+    final u = _until;
+    if (u == null) return false;
+    if (now().isBefore(u)) return true;
+    _until = null;
+    return false;
+  }
+
+  static DateTime? get until => _until;
+
+  static void markBlocked() {
+    _until = now().add(pause);
+    blocked.value = true;
+  }
+
+  static void markOk() {
+    _until = null;
+    blocked.value = false;
+  }
+
+  /// "Try live again": forget the pause so the next load asks Reddit again.
+  static void reset() => markOk();
+
+  /// A refusal (403, 429, 404, bot check, HTML page, every mirror failed) rather than a flaky connection.
+  static bool isRefusal(String why) {
+    final t = why.toLowerCase();
+    return !(t.contains('timed out') || t.contains('network error'));
+  }
+}
+
+/// Mirrors that just failed are skipped for a while, so a dead one costs one request per session, not one per page.
+class _MirrorCooldown {
+  static final _until = <String, DateTime>{};
+  static bool cooling(String base) {
+    final u = _until[base];
+    return u != null && DateTime.now().isBefore(u);
+  }
+
+  static void fail(String base) => _until[base] = DateTime.now().add(LiveGate.pause);
+  static void ok(String base) => _until.remove(base);
+  static void clear() => _until.clear();
+}
+
 String _snip(String b) => bodySnippet(b);
 
 String _unhtml(String s) => s
@@ -65,11 +126,11 @@ String _unhtml(String s) => s
     .replaceAll('&#38;', '&')
     .replaceAll('&amp;', '&');
 
-Future<http.Response> _get(Uri u, String ua, String accept) async {
+Future<http.Response> _get(Uri u, String ua, String accept, {Duration timeout = const Duration(seconds: 20)}) async {
   try {
-    return await http.get(u, headers: {'User-Agent': ua, 'Accept': accept}).timeout(const Duration(seconds: 20));
+    return await http.get(u, headers: {'User-Agent': ua, 'Accept': accept}).timeout(timeout);
   } on TimeoutException {
-    throw PublicFail('timed out', 'No response in 20 s from ${u.host}');
+    throw PublicFail('timed out', 'No response in ${timeout.inSeconds} s from ${u.host}');
   } catch (e) {
     throw PublicFail('network error', '$e');
   }
@@ -116,12 +177,14 @@ class RedditRss {
       throw PublicFail('rate-limited (HTTP 429)', 'Reddit asked to wait; skipping RSS until ${shortTime(until)}');
     }
     final u = Uri.https('www.reddit.com', '/user/$name/submitted/.rss', {'limit': '100', 'sort': 'new', 'after': ?after});
-    var r = await _get(u, ua, 'application/atom+xml');
+    var r = await _get(u, ua, 'application/atom+xml', timeout: const Duration(seconds: 10));
     if (r.statusCode == 429) {
-      // Honour Retry-After once, then give up quietly and stay off RSS for a while.
+      // Honour a short Retry-After once; a long one means "not now", so stay off RSS for a while instead of waiting.
       final wait = retryAfter(r.headers['retry-after']);
-      await Future.delayed(Duration(seconds: wait));
-      r = await _get(u, ua, 'application/atom+xml');
+      if (wait <= 5) {
+        await Future.delayed(Duration(seconds: wait));
+        r = await _get(u, ua, 'application/atom+xml', timeout: const Duration(seconds: 10));
+      }
       if (r.statusCode == 429) _blockedUntil = DateTime.now().add(Duration(seconds: retryAfter(r.headers['retry-after']) * 20));
     }
     _check(r, u);
@@ -221,19 +284,35 @@ class Redlib {
     return PublicPage(rows, next, host);
   }
 
-  /// Anubis / "verifying your browser" interstitials that some instances serve instead of the listing.
+  /// Anubis, Cloudflare and "verifying your browser" interstitials that some instances serve instead of the listing.
   static bool isChallenge(String body) {
     final t = body.length > 4000 ? body.substring(0, 4000).toLowerCase() : body.toLowerCase();
-    return t.contains('not a bot') || t.contains('verifying your browser') || t.contains('anubis');
+    const marks = ['not a bot', 'verifying your browser', 'anubis', 'just a moment', 'checking you are not', 'oh noes', 'cf-challenge'];
+    return marks.any(t.contains);
   }
 
-  /// Tries the preferred instance, then the next ones, until one returns a real listing.
+  /// Per-mirror time limit: a mirror that is up answers in a second or two; a stalled one should not hold the page.
+  static const mirrorTimeout = Duration(seconds: 8);
+  /// Whole Redlib step stops after this, even if mirrors are left untried.
+  static const budget = Duration(seconds: 16);
+
+  /// Tries the preferred instance, then the next ones, until one returns a real listing. Mirrors that failed
+  /// recently are skipped, and the step gives up after [budget] so the archives are never kept waiting.
   static Future<PublicPage> page(String name, String? after, String ua) async {
     final fails = <String>[];
+    final sw = Stopwatch()..start();
     for (final base in RedlibConfig.order) {
+      if (_MirrorCooldown.cooling(base)) {
+        fails.add('${Uri.parse(base).host}: skipped (failed recently)');
+        continue;
+      }
+      if (sw.elapsed > budget) {
+        fails.add('${Uri.parse(base).host}: skipped (time limit)');
+        continue;
+      }
       final u = Uri.parse('$base/user/$name/submitted').replace(queryParameters: {'sort': 'new', 'after': ?after});
       try {
-        final r = await _get(u, ua, 'text/html');
+        final r = await _get(u, ua, 'text/html', timeout: mirrorTimeout);
         _check(r, u);
         if (Redlib.isChallenge(r.body)) {
           throw PublicFail('bot check page', 'from $u\n${_snip(r.body)}');
@@ -246,12 +325,16 @@ class Redlib {
         if (p.rows.isEmpty && after == null) {
           throw PublicFail('empty page', 'from $u');
         }
+        _MirrorCooldown.ok(base);
         return p;
       } on PublicFail catch (e) {
+        if (e.why != 'empty page') _MirrorCooldown.fail(base);
         fails.add('${Uri.parse(base).host}: ${e.why}');
       }
     }
     throw PublicFail('all instances failed', fails.join('\n'));
   }
-}
 
+  /// Settings or "Try live again": give every mirror a fresh chance.
+  static void clearCooldown() => _MirrorCooldown.clear();
+}
