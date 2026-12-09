@@ -124,7 +124,8 @@ class _SearchScreenState extends State<SearchScreen> {
     return Scaffold(
       extendBodyBehindAppBar: true,
       backgroundColor: Colors.transparent,
-      appBar: AppBar(flexibleSpace: const GlassBar(), 
+      appBar: AppBar(
+        flexibleSpace: const GlassBar(),
         title: const Text('Search', style: TextStyle(fontWeight: FontWeight.bold)),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(112),

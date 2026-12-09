@@ -53,7 +53,7 @@ class _ViewerState extends State<Viewer> {
     final items = (all ? e.post.media : [e.item]).where((it) => !it.external).toList();
     if (items.isEmpty) return;
     final m = ScaffoldMessenger.of(context);
-    m.showSnackBar(SnackBar(content: Text('Downloading ${items.length} item(s)…')));
+    m.showSnackBar(SnackBar(content: Text(items.length == 1 ? 'Saving…' : 'Saving ${items.length} items…')));
     var ok = 0;
     for (final it in items) {
       try {
@@ -61,10 +61,12 @@ class _ViewerState extends State<Viewer> {
         ok++;
         if (ok == 1) Interest.downloaded(e.post);
       } catch (err) {
-        m.showSnackBar(SnackBar(content: Text('Failed: $err')));
+        m.showSnackBar(SnackBar(content: Text('Could not save: ${friendlySaveError(err)}')));
       }
     }
-    m.showSnackBar(SnackBar(content: Text('Saved $ok/${items.length} to Pictures')));
+    if (ok == 0) return;
+    final where = items.every((it) => it.type != MediaType.image) ? 'Movies' : items.every((it) => it.type == MediaType.image) ? 'Pictures' : 'Pictures and Movies';
+    m.showSnackBar(SnackBar(content: Text(items.length == 1 ? 'Saved to $where' : 'Saved $ok of ${items.length} to $where')));
   }
 
   Widget _photo(String url, MediaItem it) =>
@@ -83,8 +85,8 @@ class _ViewerState extends State<Viewer> {
               foregroundColor: Colors.white,
               title: Text(e.post.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15)),
               actions: [
-                if (e.item.type == MediaType.image)
-                IconButton(icon: const Icon(Icons.download), tooltip: 'Download', onPressed: () => _download()),
+                if (!e.item.external)
+                  IconButton(icon: const Icon(Icons.download), tooltip: 'Download', onPressed: () => _download()),
                 if (e.post.media.where((it) => !it.external).length > 1)
                   IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Download all', onPressed: () => _download(all: true)),
                 IconButton(
@@ -273,4 +275,13 @@ Future<void> copyPostLink(BuildContext context, Post p) async {
   final m = ScaffoldMessenger.maybeOf(context);
   await Clipboard.setData(ClipboardData(text: postLink(p)));
   m?.showSnackBar(const SnackBar(content: Text('Link copied'), duration: Duration(seconds: 2)));
+}
+
+/// Short reason for a failed save, without stack traces or URLs.
+String friendlySaveError(Object e) {
+  final t = '$e';
+  if (t.contains('ermission')) return 'storage permission is off';
+  if (RegExp(r'\b(404|410)\b').hasMatch(t) || t.contains('Gone')) return 'the file is gone';
+  if (t.contains('SocketException') || t.contains('timed out') || t.contains('Timeout')) return 'no connection';
+  return 'something went wrong, try again';
 }

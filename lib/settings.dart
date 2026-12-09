@@ -292,8 +292,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const Divider(),
-        const ListTile(dense: true, title: Text('No-login public sources (Deep Search)'),
-            subtitle: Text('Used when logged out, in order: Reddit JSON → Reddit RSS → Redlib → archives. Merged by post id.')),
+        const ListTile(dense: true, title: Text('No-login sources'),
+            subtitle: Text('Public archives (Arctic Shift, PullPush) are the main source. Live Reddit (JSON, RSS, Redlib) is tried '
+                'alongside and skipped for 20 minutes when Reddit blocks it. Results are merged by post id.')),
+        ValueListenableBuilder(
+          valueListenable: LiveGate.blocked,
+          builder: (_, off, _) => ListTile(
+            key: const Key('live-status'),
+            leading: Icon(off ? Icons.cloud_off_outlined : Icons.cloud_done_outlined),
+            title: Text(off ? 'Live Reddit is blocked for now' : 'Live Reddit is tried on every load'),
+            subtitle: Text(off ? 'Using archives only. Tap to try live again.' : 'Archives fill in whatever it misses.'),
+            onTap: off
+                ? () {
+                    LiveGate.reset();
+                    Redlib.clearCooldown();
+                  }
+                : null,
+          ),
+        ),
         ValueListenableBuilder(
           valueListenable: RedlibConfig.rssEnabled,
           builder: (_, on, _) => SwitchListTile(
