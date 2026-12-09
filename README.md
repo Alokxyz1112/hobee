@@ -55,7 +55,7 @@ I'm a student and this is a hobby project. It works well for me, but read [Known
 
 ## Features
 
-- **Deep Search** for a username: Reddit JSON, Reddit RSS, Redlib and public archives (Arctic Shift, optionally PullPush), merged by post id
+- **Deep Search** for a username: public archives first (Arctic Shift, PullPush), plus live Reddit (JSON, RSS, Redlib) when Reddit allows it, merged by post id
 - Every tile is labelled **Live**, **Archive** or **Removed**, so you know what still exists on Reddit
 - **Hide duplicates**: exact URL matching plus perceptual hashing (dHash), so reposts of the same picture show up once
 - **Original quality** mode: the viewer and downloads use the original upload (i.redd.it / imgur original) instead of Reddit's resized preview
@@ -73,7 +73,9 @@ I'm a student and this is a hobby project. It works well for me, but read [Known
 - Crash-proof startup with a safe mode
 - Simple account suggestions and search, with no filter panels
 - Light / Dark / Auto theme
-- Works without logging in. Logging in with Reddit (bring your own client ID) unlocks the Home feed and the Search tab
+- **Search** users and subreddits without logging in (from the archives)
+- YouTube, Vimeo, Twitch, TikTok and Dailymotion posts show as video tiles that open in their own app
+- Works without logging in. Logging in with Reddit (bring your own client ID) only adds your Home feed
 
 ## Screenshots
 
@@ -93,7 +95,7 @@ The photos are nature posts from a public profile. You can see real source error
 
 ## Install
 
-1. Download `Hobee-1.6.7.apk` from the [Releases](../../releases) page. It works on every phone.
+1. Download `Hobee-1.7.0.apk` from the [Releases](../../releases) page. It works on every phone.
 2. Open it on your phone and allow "install unknown apps" for your browser or file manager.
 3. That's it. Deep Search works straight away without logging in.
 
@@ -315,18 +317,17 @@ No ads, no analytics, no tracking, no server of mine. Everything goes straight f
 
 ## Known issues
 
-- **Reddit JSON often returns 403** and **RSS gets rate-limited (429)**. Hobee falls back to the other sources, but sometimes you only get archive results.
+- **Reddit blocks live reads from apps.** Reddit JSON returns 403, RSS 404 or 429, and most Redlib mirrors show bot checks. Hobee says so once, shows archive results, and asks live Reddit again after 20 minutes (or when you tap Try live again). The newest posts can be a few hours behind.
 - **Login needs your own client ID**, and Reddit may still want an access request before it works.
-- **Search tab needs login** for now.
 - **Arctic Shift author search misses posts whose author was later set to `[deleted]`.** The `u_NAME` search catches some of them, but not all.
-- **Redlib instances go down.** If all of them fail, switch the preferred instance in Settings.
-- **Some archived pictures are just gone.** If the poster deleted the image, Reddit deletes the original, every preview size and the thumbnail. Arctic Shift and PullPush only keep the post text and links, not the files, so unless the Wayback Machine happened to save it there's nothing left to show. In my test run that was about 1 in 5 archive images. Those now show "Image gone" instead of a reload icon.
+- **Redlib instances go down.** Hobee tries a few, gives each 8 seconds and skips the dead ones for a while. You can pick another in Settings.
+- **Some archived pictures are just gone.** Hobee now also searches the Wayback Machine's index for other copies of the same file. If the poster deleted the image, Reddit deletes the original, every preview size and the thumbnail. Arctic Shift and PullPush only keep the post text and links, not the files, so unless the Wayback Machine happened to save it there's nothing left to show. In my test run that was about 1 in 5 archive images. Those now show "Image gone" instead of a reload icon.
 - **Tiles stopped loading after a long scroll (1.3.7).** Fixed in 1.3.8. If a tile still stays blank, scroll away and back; it checks again on its own now. Tapping a grey tile also rechecks it.
 - **Viewer black screen (1.3.5)**: some phones showed a black screen with only a retry icon. 1.3.6 reworks the fallback chain, decodes at screen size, sends a proper User-Agent and makes retry actually re-download. If it still happens to you, long-press the screen and open an issue with the URL/status it shows.
 
 ## FAQ
 
-**Do I need a Reddit account?** No. Deep Search works logged out. You need an account plus your own client ID only for Home and Search.
+**Do I need a Reddit account?** No. Deep Search and Search work logged out. You need an account plus your own client ID only for your Home feed.
 
 **Why doesn't Hobee ship its own Reddit key?** Reddit's API terms, and my access request is still pending. Bring-your-own keeps everyone inside their own rate limit.
 
@@ -341,7 +342,6 @@ No ads, no analytics, no tracking, no server of mine. Everything goes straight f
 ## Roadmap
 
 - Proper Reddit OAuth by default once my API access is approved
-- Public (no-login) sources for the Search tab
 - More testing on different phones
 
 ## The journey
@@ -366,6 +366,7 @@ Some of what went wrong while building this. All of these actually happened.
 
 ## Changelog
 
+- **1.7.0**: Archives first. Reddit now blocks live reads from apps, so Hobee leans on the public archives (Arctic Shift, then PullPush) and shows one calm note with how fresh they are, instead of a list of errors. Live Reddit is skipped for 20 minutes after it refuses, so pages load fast. Dead Redlib mirrors replaced. Search works without logging in. YouTube and other outside videos open in their own app. Single videos can be saved again. Home without an account leads to the parts that work. Copy link in the viewer. Better Wayback lookups for deleted pictures. Search results no longer hide under the search bar.
 - **1.6.2**: Profiles load again: archive requests are queued so Arctic Shift no longer refuses them, with retries and time limits everywhere. Expired preview images fall back to the original and never crash. Fixes for the disposed image stream crash and false safe mode starts.
 - **1.6.7**: Load all is steadier on big profiles and subreddits. It loads one page at a time, shows how many posts it has and how far back, has a Stop button, and carries on past a busy source instead of freezing. Lower memory use while loading. Technical details are shorter and easier to read.
 - **1.6.6**: Subreddit search finds more. It looks through titles, text, flair, authors and links, keeps searching older posts on its own until it finds matches, and shows how far back it has checked. Text post matches can be shown with one tap, and words typed in the filter box can search the whole subreddit. Steadier paging when the archive is slow.
