@@ -49,7 +49,8 @@ class _ViewerState extends State<Viewer> {
 
   Future<void> _download({bool all = false}) async {
     final e = widget.entries[cur];
-    final items = all ? e.post.media : [e.item];
+    final items = (all ? e.post.media : [e.item]).where((it) => !it.external).toList();
+    if (items.isEmpty) return;
     final m = ScaffoldMessenger.of(context);
     m.showSnackBar(SnackBar(content: Text('Downloading ${items.length} item(s)…')));
     var ok = 0;
@@ -83,7 +84,7 @@ class _ViewerState extends State<Viewer> {
               actions: [
                 if (e.item.type == MediaType.image)
                 IconButton(icon: const Icon(Icons.download), tooltip: 'Download', onPressed: () => _download()),
-                if (e.post.media.length > 1)
+                if (e.post.media.where((it) => !it.external).length > 1)
                   IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Download all', onPressed: () => _download(all: true)),
                 IconButton(
                     tooltip: 'Open in browser', icon: const Icon(Icons.open_in_new),
@@ -100,6 +101,7 @@ class _ViewerState extends State<Viewer> {
             onPageChanged: (i) { markRead(widget.entries[i].post.id); if (widget.entries[i].post.id != widget.entries[cur].post.id) Interest.opened(widget.entries[i].post); setState(() => cur = i); },
             itemBuilder: (_, i) {
               final it = widget.entries[i].item;
+              if (it.external) return ExternalVideoPage(item: it);
               if (it.type == MediaType.video) return VideoPage(item: it, active: i == cur);
               if (isDeep(currentSource.value)) {
                 return FutureBuilder<String?>(

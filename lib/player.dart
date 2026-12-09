@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'embeds.dart';
@@ -376,5 +377,63 @@ class _VideoPageState extends State<VideoPage> {
         ]),
       ),
     );
+  }
+}
+
+/// Opens an outside video page in its own app (YouTube app) or the browser. Seam for tests.
+Future<bool> Function(Uri url) openExternal = (u) => launchUrl(u, mode: LaunchMode.externalApplication);
+
+/// Viewer page for a video that only plays on its own site: its poster, a play button and one clear action.
+class ExternalVideoPage extends StatelessWidget {
+  final MediaItem item;
+  const ExternalVideoPage({super.key, required this.item});
+
+  Future<void> _open(BuildContext context) async {
+    final m = ScaffoldMessenger.maybeOf(context);
+    var ok = false;
+    try {
+      ok = await openExternal(Uri.parse(item.url));
+    } catch (_) {}
+    if (!ok) m?.showSnackBar(SnackBar(content: Text('Could not open ${item.site}. Is a browser installed?')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final poster = item.thumb.startsWith('http') ? item.thumb : null;
+    return Stack(fit: StackFit.expand, children: [
+      if (poster != null)
+        Center(
+          child: Image.network(poster, fit: BoxFit.contain, headers: const {'User-Agent': Embeds.ua},
+              errorBuilder: (_, _, _) => const SizedBox.shrink()),
+        ),
+      const DecoratedBox(decoration: BoxDecoration(color: Color(0x80000000))),
+      Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Semantics(
+            button: true,
+            label: 'Play on ${item.site}',
+            child: InkResponse(
+              key: const Key('external-play'),
+              onTap: () => _open(context),
+              radius: 48,
+              child: const Icon(Icons.play_circle_fill, color: Colors.white, size: 76),
+            ),
+          ),
+          const SizedBox(height: 16),
+          FilledButton.tonalIcon(
+            key: const Key('external-open'),
+            onPressed: () => _open(context),
+            icon: const Icon(Icons.open_in_new, size: 18),
+            label: Text('Watch on ${item.site}'),
+          ),
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Text('${item.site} videos play in their own app or your browser.',
+                textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70, fontSize: 12.5)),
+          ),
+        ]),
+      ),
+    ]);
   }
 }

@@ -15,7 +15,12 @@ class MediaItem {
   final bool redditVideo;
   /// Resized/recompressed Reddit preview of the same media (fallback when the original fails, or when 'Original quality' is off).
   final String? preview;
-  MediaItem(this.type, this.url, this.thumb, {this.hls, this.redditVideo = false, this.preview});
+  /// Set for videos that only play on their own site (YouTube, Vimeo...): the site name. [url] is the page.
+  final String? site;
+  MediaItem(this.type, this.url, this.thumb, {this.hls, this.redditVideo = false, this.preview, this.site});
+
+  /// Opens outside Hobee; nothing to stream or save.
+  bool get external => site != null;
 
   /// URL the viewer and downloads should use.
   String get full => originalQuality.value || preview == null || preview!.isEmpty ? url : preview!;
@@ -152,6 +157,17 @@ List<MediaItem> parseMedia(Map<String, dynamic> d0) {
     final rvp = d['preview']?['reddit_video_preview'];
     final backup = rvp is Map && rvp['fallback_url'] != null ? unesc(rvp['fallback_url']) : null;
     out.add(MediaItem(MediaType.video, url, th, preview: backup));
+    return out;
+  }
+
+  // YouTube, Vimeo, Twitch, TikTok, Dailymotion: shown as a video tile that opens on its own site.
+  final ext = Embeds.external(url);
+  if (ext != null) {
+    final oe = (d['secure_media'] ?? d['media'])?['oembed'];
+    var th = thumb;
+    if (th.isEmpty && oe is Map && oe['thumbnail_url'] is String) th = unesc(oe['thumbnail_url']);
+    if (th.isEmpty) th = ext.poster ?? '';
+    out.add(MediaItem(MediaType.video, ext.url, th, site: ext.site));
     return out;
   }
 

@@ -55,6 +55,7 @@ class Downloader {
   /// Downloads one media item and saves it to Pictures or Movies with a plain timestamp name.
   /// [baseName] is no longer used for the file name, so nothing names the source.
   static Future<String> save(MediaItem m, String baseName) async {
+    if (m.external) throw ExternalMediaException(m.site!);
     await _perm();
     final ts = DateTime.now().millisecondsSinceEpoch;
     if (m.type == MediaType.video) {
@@ -200,4 +201,12 @@ String? bestDashVideo(String mpd, String base) {
     }
   }
   return best;
+}
+
+/// Thrown for videos that live on another site (YouTube...): there is no file to save.
+class ExternalMediaException implements Exception {
+  final String site;
+  const ExternalMediaException(this.site);
+  @override
+  String toString() => 'plays on $site, nothing to save';
 }

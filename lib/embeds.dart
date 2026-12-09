@@ -35,6 +35,26 @@ class Embeds {
     return b == null ? null : '$b/HLSPlaylist.m3u8';
   }
 
+  /// Video sites that only play in their own app or page (no direct file Hobee may stream). Returns where it is
+  /// from and the best poster image we can derive, or null for anything Hobee plays itself.
+  static ExternalVideo? external(String url) {
+    final u = url.trim();
+    final yt = RegExp(r'^https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|embed/|live/|v/)|youtube-nocookie\.com/embed/|youtu\.be/)([A-Za-z0-9_-]{11})',
+            caseSensitive: false)
+        .firstMatch(u);
+    if (yt != null) {
+      final id = yt.group(1)!;
+      return ExternalVideo('YouTube', 'https://www.youtube.com/watch?v=$id', 'https://i.ytimg.com/vi/$id/hqdefault.jpg');
+    }
+    if (RegExp(r'^https?://(?:www\.|player\.)?vimeo\.com/(?:video/)?\d+', caseSensitive: false).hasMatch(u)) return ExternalVideo('Vimeo', u, null);
+    if (RegExp(r'^https?://(?:clips\.twitch\.tv/|(?:www\.|m\.)?twitch\.tv/[^/]+/(?:clip|videos?)/)', caseSensitive: false).hasMatch(u)) {
+      return ExternalVideo('Twitch', u, null);
+    }
+    if (RegExp(r'^https?://(?:www\.|m\.|vm\.)?tiktok\.com/', caseSensitive: false).hasMatch(u)) return ExternalVideo('TikTok', u, null);
+    if (RegExp(r'^https?://(?:www\.)?(?:dailymotion\.com/video/|dai\.ly/)', caseSensitive: false).hasMatch(u)) return ExternalVideo('Dailymotion', u, null);
+    return null;
+  }
+
   static bool needsResolve(String url) => redgifsId(url) != null && !url.contains('.mp4') || streamableId(url) != null;
 
   static Future<String> _redgifsToken({bool fresh = false}) async {
@@ -79,4 +99,11 @@ class Embeds {
     _cache[url] = out;
     return out;
   }
+}
+
+/// A video that plays on its own site. [url] is the page to open; [poster] may be null.
+class ExternalVideo {
+  final String site, url;
+  final String? poster;
+  const ExternalVideo(this.site, this.url, this.poster);
 }
