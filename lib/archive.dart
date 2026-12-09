@@ -582,6 +582,47 @@ class Archive {
     return null;
   }
 
+  /// Search tab without login: users whose name starts with [prefix] (Arctic Shift). Short prefixes can time out
+  /// on the archive, so an exact-name lookup is the fallback. No filters of any kind are applied.
+  static Future<List<Map<String, dynamic>>> searchUsers(String prefix) async {
+    List<Map<String, dynamic>> rows;
+    try {
+      rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author_prefix': prefix, 'limit': '15'}),
+          retry429: true, retrySlow: false);
+    } on _Unavailable {
+      rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author': prefix, 'limit': '5'}),
+          retry429: true, retrySlow: false);
+    }
+    return archiveUserRows(rows, prefix);
+  }
+
+  /// Pure: Arctic Shift user rows -> search rows {name, posts, lastPost}, exact match first.
+  @visibleForTesting
+  static List<Map<String, dynamic>> archiveUserRows(List<Map<String, dynamic>> rows, String query) {
+    int? n(Object? v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+    final out = [
+      for (final r in rows)
+        if (r['author'] is String && '${r['author']}'.isNotEmpty && r['author'] != '[deleted]')
+          <String, dynamic>{
+            'name': r['author'],
+            'posts': r['_meta'] is Map ? n((r['_meta'] as Map)['num_posts']) : null,
+            'lastPost': r['_meta'] is Map ? n((r['_meta'] as Map)['last_post_at']) : null,
+            '_archive': true,
+          }
+    ];
+    final q = query.toLowerCase();
+    out.sort((a, b) => ('${a['name']}'.toLowerCase() == q ? 0 : 1).compareTo('${b['name']}'.toLowerCase() == q ? 0 : 1));
+    return out;
+  }
+
+  /// Search tab without login: subreddits whose name starts with [prefix] (Arctic Shift). Rows already have
+  /// Reddit's own field names (display_name, subscribers, public_description, icon_img).
+  static Future<List<Map<String, dynamic>>> searchSubs(String prefix) async {
+    final rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/subreddits/search', {'subreddit_prefix': prefix, 'limit': '15'}),
+        retry429: true, retrySlow: false);
+    return [for (final r in rows) if (r['display_name'] is String) r..['_archive'] = true];
+  }
+
   /// Subreddit name suggestions by prefix (Arctic Shift).
   static Future<List<String>> subNames(String prefix) async {
     if (prefix.length < 2) return [];
