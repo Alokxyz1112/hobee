@@ -192,7 +192,24 @@ class LoginPrompt extends StatelessWidget {
               const SizedBox(height: 8),
               const Text('Your Reddit media, ad-free.', textAlign: TextAlign.center),
               const SizedBox(height: 24),
-              FilledButton.icon(onPressed: () => startLogin(context), icon: const Icon(Icons.login), label: const Text('Log in with Reddit')),
+              // Everything below works without an account; logging in only adds this Home feed.
+              FilledButton.icon(
+                key: const Key('browse-user'),
+                onPressed: () => openDeepSearch(),
+                icon: const Icon(Icons.manage_search),
+                label: const Text('Look up a user or subreddit'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                key: const Key('browse-search'),
+                onPressed: () => mainTab.value = 2,
+                icon: const Icon(Icons.search),
+                label: const Text('Search names'),
+              ),
+              const SizedBox(height: 20),
+              Text('No account needed. Log in only for your own Home feed.',
+                  textAlign: TextAlign.center, style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+              TextButton.icon(onPressed: () => startLogin(context), icon: const Icon(Icons.login, size: 18), label: const Text('Log in with Reddit')),
               if (Auth.i.lastError != null) ...[
                 const SizedBox(height: 16),
                 Text(Auth.i.lastError!, style: const TextStyle(color: accent), textAlign: TextAlign.center),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'glass.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -86,6 +87,10 @@ class _ViewerState extends State<Viewer> {
                 IconButton(icon: const Icon(Icons.download), tooltip: 'Download', onPressed: () => _download()),
                 if (e.post.media.where((it) => !it.external).length > 1)
                   IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Download all', onPressed: () => _download(all: true)),
+                IconButton(
+                    key: const Key('copy-link'),
+                    tooltip: 'Copy link', icon: const Icon(Icons.link),
+                    onPressed: () => copyPostLink(context, e.post)),
                 IconButton(
                     tooltip: 'Open in browser', icon: const Icon(Icons.open_in_new),
                     onPressed: () => launchUrl(Uri.parse('https://www.reddit.com${e.post.permalink}'), mode: LaunchMode.externalApplication)),
@@ -258,4 +263,14 @@ class PhotoFallbackState extends State<PhotoFallback> {
       ),
     );
   }
+}
+
+/// Reddit link of a post, for copying or sharing.
+String postLink(Post p) => p.permalink.startsWith('http') ? p.permalink : 'https://www.reddit.com${p.permalink}';
+
+/// Copies the post's Reddit link and says so.
+Future<void> copyPostLink(BuildContext context, Post p) async {
+  final m = ScaffoldMessenger.maybeOf(context);
+  await Clipboard.setData(ClipboardData(text: postLink(p)));
+  m?.showSnackBar(const SnackBar(content: Text('Link copied'), duration: Duration(seconds: 2)));
 }

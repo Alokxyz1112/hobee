@@ -233,7 +233,7 @@ class DeepStatusPanel extends StatelessWidget {
         final liveOff = st.any(isLiveBlockedStatus);
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           if (bulk) const LinearProgressIndicator(),
-          if (liveOff) LiveBlockedNote(onTryAgain: onRetry),
+          if (liveOff) LiveBlockedNote(onTryAgain: onRetry, newest: newestOf(all)),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 4, 0),
             child: Row(children: [
@@ -309,7 +309,9 @@ class DeepStatusPanel extends StatelessWidget {
 /// One calm line instead of a list of source errors when Reddit blocks live reads.
 class LiveBlockedNote extends StatelessWidget {
   final VoidCallback? onTryAgain;
-  const LiveBlockedNote({super.key, this.onTryAgain});
+  /// Newest post loaded, so you can see how fresh the archive is.
+  final DateTime? newest;
+  const LiveBlockedNote({super.key, this.onTryAgain, this.newest});
 
   static const text = 'Reddit is not letting apps read live posts right now, so these come from public archives. '
       'The newest posts can be a few hours behind.';
@@ -330,6 +332,12 @@ class LiveBlockedNote extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.35, color: cs.onSurfaceVariant))),
             ]),
+            if (newest != null)
+              Padding(
+                padding: const EdgeInsets.only(left: 28, top: 6),
+                child: Text('Newest post here: ${ageLabel(newest!, DateTime.now())}',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
+              ),
             if (onTryAgain != null)
               Align(
                 alignment: Alignment.centerRight,
@@ -347,6 +355,25 @@ class LiveBlockedNote extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Newest post time in [posts], or null.
+DateTime? newestOf(List<Post> posts) {
+  if (posts.isEmpty) return null;
+  final t = posts.map((p) => p.created).reduce((a, b) => a > b ? a : b);
+  return t <= 0 ? null : DateTime.fromMillisecondsSinceEpoch(t * 1000);
+}
+
+/// 'just now', '5 min ago', '3 h ago', '2 days ago', '4 months ago', '2 years ago'.
+String ageLabel(DateTime t, DateTime now) {
+  final d = now.difference(t);
+  if (d.inMinutes < 2) return 'just now';
+  if (d.inHours < 1) return '${d.inMinutes} min ago';
+  if (d.inDays < 1) return '${d.inHours} h ago';
+  if (d.inDays < 2) return '1 day ago';
+  if (d.inDays < 60) return '${d.inDays} days ago';
+  if (d.inDays < 730) return '${d.inDays ~/ 30} months ago';
+  return '${d.inDays ~/ 365} years ago';
 }
 
 /// Friendly one-line reason for a source that did not answer.

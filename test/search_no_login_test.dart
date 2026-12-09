@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hobee/archive.dart';
@@ -9,6 +10,8 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 void main() {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
+  // Own database folder: other test files use hobee.db at the same time and clear it.
+  setUpAll(() => databaseFactory.setDatabasesPath(Directory.systemTemp.createTempSync('hobee_test').path));
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     deepSource.value = null;
