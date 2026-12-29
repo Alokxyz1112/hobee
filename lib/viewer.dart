@@ -53,11 +53,20 @@ class _ViewerState extends State<Viewer> {
     final items = (all ? e.post.media : [e.item]).where((it) => !it.external).toList();
     if (items.isEmpty) return;
     final m = ScaffoldMessenger.of(context);
-    m.showSnackBar(SnackBar(content: Text(items.length == 1 ? 'Saving…' : 'Saving ${items.length} items…')));
+    ({String uri, String label}) folder;
+    try {
+      folder = await DownloadConfig.ensureFolder();
+    } on DownloadCancelledException {
+      return;
+    } catch (err) {
+      m.showSnackBar(SnackBar(content: Text('Could not open folder: ${friendlySaveError(err)}')));
+      return;
+    }
+    m.showSnackBar(SnackBar(content: Text(items.length == 1 ? 'Saving to ${folder.label}…' : 'Saving ${items.length} items to ${folder.label}…')));
     var ok = 0;
     for (final it in items) {
       try {
-        await Downloader.save(it, 'hobee_${e.post.id}');
+        await Downloader.save(it, 'hobee_${e.post.id}', folderUri: folder.uri, folderLabel: folder.label);
         ok++;
         if (ok == 1) Interest.downloaded(e.post);
       } catch (err) {
@@ -65,8 +74,10 @@ class _ViewerState extends State<Viewer> {
       }
     }
     if (ok == 0) return;
-    final where = items.every((it) => it.type != MediaType.image) ? 'Movies' : items.every((it) => it.type == MediaType.image) ? 'Pictures' : 'Pictures and Movies';
-    m.showSnackBar(SnackBar(content: Text(items.length == 1 ? 'Saved to $where' : 'Saved $ok of ${items.length} to $where')));
+    m.showSnackBar(SnackBar(
+      content: Text(items.length == 1 ? 'Saved to ${folder.label}' : 'Saved $ok of ${items.length} to ${folder.label}'),
+      action: SnackBarAction(label: 'Open', onPressed: () => DownloadConfig.openFolder(folder.uri)),
+    ));
   }
 
   Widget _photo(String url, MediaItem it) =>

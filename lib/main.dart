@@ -8,6 +8,8 @@ import 'player.dart';
 import 'archive.dart';
 import 'public_sources.dart';
 import 'auth.dart';
+import 'download.dart';
+import 'web_session.dart';
 import 'filters.dart';
 import 'deep_search.dart';
 import 'nav.dart';
@@ -53,6 +55,8 @@ Future<void> _main() async {
   // Older builds saved suggestion filter choices; they are gone now, so drop the key.
   await _safe('suggest', () async => sp.remove('suggestPrefs'));
   await _safe('video', VideoPrefs.load);
+  await _safe('download', DownloadConfig.load);
+  await _safe('webSession', RedditWebSession.i.init);
   await _safe('auth', Auth.i.init);
   // Thumbs are decoded at display size (cacheWidth), so 120 MB holds plenty without OOM pressure on big lists.
   PaintingBinding.instance.imageCache

@@ -35,6 +35,21 @@ class Embeds {
     return b == null ? null : '$b/HLSPlaylist.m3u8';
   }
 
+  /// DASH manifest for a v.redd.it video (also carries audio when HLS fails).
+  static String? redditDash(String url) {
+    final b = vreddit(url);
+    return b == null ? null : '$b/DASHPlaylist.mpd';
+  }
+
+  /// Imgur .gifv -> direct .mp4.
+  static String normalizeGifv(String url) {
+    final u = url.trim();
+    if (RegExp(r'^https?://i\.imgur\.com/[^?]+\.gifv$', caseSensitive: false).hasMatch(u)) {
+      return '${u.substring(0, u.length - 5)}.mp4';
+    }
+    return u;
+  }
+
   /// Video sites that only play in their own app or page (no direct file Hobee may stream). Returns where it is
   /// from and the best poster image we can derive, or null for anything Hobee plays itself.
   static ExternalVideo? external(String url) {
@@ -75,7 +90,7 @@ class Embeds {
   /// Direct playable mp4 (or the url as is when it's already direct).
   static Future<String> playable(String url) async {
     if (_cache[url] != null) return _cache[url]!;
-    String out = url;
+    String out = normalizeGifv(url);
     final rg = redgifsId(url);
     final st = streamableId(url);
     if (rg != null && !url.contains('.mp4')) {

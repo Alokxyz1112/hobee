@@ -2,8 +2,8 @@ import 'error_text.dart';
 import 'clean_image.dart' show withRedditOriginals;
 import 'package:flutter/material.dart';
 import 'archive.dart';
-import 'public_sources.dart';
 import 'models.dart';
+import 'web_session.dart';
 
 /// Image that, for archive posts, lazily checks availability (original -> preview -> thumbnail -> Wayback) and shows
 /// an 'Image gone' state when nothing reachable is left. Tap that state to check again.
@@ -339,15 +339,32 @@ class LiveBlockedNote extends StatelessWidget {
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
               ),
             if (onTryAgain != null)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  onPressed: () {
-                    LiveGate.reset();
-                    Redlib.clearCooldown();
-                    onTryAgain!();
-                  },
-                  child: const Text('Try live again'),
+              Padding(
+                padding: const EdgeInsets.only(top: 4, right: 4),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 4,
+                  children: [
+                    if (!RedditWebSession.i.signedIn)
+                      TextButton(
+                        key: const Key('live-blocked-signin'),
+                        onPressed: () async {
+                          final ok = await showRedditLogin(context);
+                          if (ok) {
+                            resetAllLiveGates();
+                            onTryAgain!();
+                          }
+                        },
+                        child: const Text('Sign in to Reddit for live posts'),
+                      ),
+                    TextButton(
+                      onPressed: () {
+                        resetAllLiveGates();
+                        onTryAgain!();
+                      },
+                      child: const Text('Try live again'),
+                    ),
+                  ],
                 ),
               ),
           ]),
@@ -380,6 +397,7 @@ String ageLabel(DateTime t, DateTime now) {
 String friendlyError(String? e) {
   final t = (e ?? '').toLowerCase();
   if (t == liveBlocked || t == livePaused) return 'blocked by Reddit for now, using archives';
+  if (t.contains('temporarily down')) return 'temporarily down (rechecking later)';
   if (t.contains('429') || t.contains('rate')) return 'busy right now, will work later';
   if (t.contains('403') || t.contains('blocked')) return 'blocked from this network';
   if (t.contains('timed out') || t.contains('timeout')) return 'too slow to answer';

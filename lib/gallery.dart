@@ -18,6 +18,8 @@ import 'viewed.dart';
 import 'find_ui.dart';
 import 'models.dart';
 import 'source_bar.dart';
+import 'accounts.dart';
+import 'download.dart';
 import 'viewer.dart';
 
 const _months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -53,6 +55,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
   bool loading = false, done = false, seeking = false, bulk = false, cancel = false;
   int bulkPages = 0;
   String? error, seekMsg;
+  final Set<String> _selected = {};
+  bool get _selecting => _selected.isNotEmpty;
 
   bool _active = true;
   String? _loaded;
@@ -399,11 +403,143 @@ class _GalleryScreenState extends State<GalleryScreen> {
     );
   }
 
+
+  void _toggleSelect(String postId) {
+    setState(() {
+      if (!_selected.remove(postId)) _selected.add(postId);
+    });
+  }
+
+  void _selectAllVisible() {
+    setState(() {
+      for (final e in entries) {
+        _selected.add(e.post.id);
+      }
+    });
+  }
+
+  void _clearSelection() {
+    setState(() => _selected.clear());
+  }
+
+  Future<void> _downloadSelected() async {
+    if (_selected.isEmpty) return;
+    final postsById = <String, Post>{};
+    for (final e in entries) {
+      if (_selected.contains(e.post.id)) postsById.putIfAbsent(e.post.id, () => e.post);
+    }
+    final queue = <(Post, MediaItem)>[
+      for (final p in postsById.values)
+        for (final m in p.media)
+          if (!m.external) (p, m),
+    ];
+    if (queue.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No downloadable media in selected posts')));
+      return;
+    }
+
+    ({String uri, String label}) folder;
+    try {
+      folder = await DownloadConfig.ensureFolder();
+    } on DownloadCancelledException {
+      return;
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not open folder: $err')));
+      }
+      return;
+    }
+    if (!mounted) return;
+
+    final progress = ValueNotifier<(int done, int total, String label)>((0, queue.length, folder.label));
+    var skipAllErrors = false;
+    var saved = 0;
+    var failed = 0;
+    var aborted = false;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: ValueListenableBuilder(
+          valueListenable: progress,
+          builder: (_, p, _) => AlertDialog(
+            title: Text('Downloading to ${p.$3}'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              LinearProgressIndicator(value: p.$2 == 0 ? null : p.$1 / p.$2),
+              const SizedBox(height: 10),
+              Text('${p.$1} of ${p.$2} files'),
+            ]),
+            actions: [
+              TextButton(onPressed: () { aborted = true; }, child: const Text('Stop')),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    for (var idx = 0; idx < queue.length && !aborted; idx++) {
+      final (post, item) = queue[idx];
+      var retry = true;
+      while (retry && !aborted) {
+        retry = false;
+        try {
+          await Downloader.save(item, 'hobee_${post.id}', folderUri: folder.uri, folderLabel: folder.label);
+          saved++;
+          if (saved == 1) Interest.downloaded(post);
+        } catch (err) {
+          if (skipAllErrors || !mounted) {
+            failed++;
+          } else {
+            final choice = await showDialog<String>(
+              context: context,
+              barrierDismissible: false,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Download failed'),
+                content: Text('File ${idx + 1} of ${queue.length} failed:\n$err'),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(ctx, 'skipAll'), child: const Text('Skip all')),
+                  TextButton(onPressed: () => Navigator.pop(ctx, 'skip'), child: const Text('Skip')),
+                  FilledButton(onPressed: () => Navigator.pop(ctx, 'retry'), child: const Text('Retry')),
+                ],
+              ),
+            );
+            if (choice == 'retry') {
+              retry = true;
+            } else {
+              if (choice == 'skipAll') skipAllErrors = true;
+              failed++;
+            }
+          }
+        }
+      }
+      progress.value = (idx + 1, queue.length, folder.label);
+    }
+
+    if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    progress.dispose();
+    if (!mounted) return;
+    _clearSelection();
+    final msg = failed == 0
+        ? 'Saved $saved file${saved == 1 ? '' : 's'} to ${folder.label}'
+        : 'Saved $saved file${saved == 1 ? '' : 's'} to ${folder.label} ($failed skipped)';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg),
+      action: saved > 0 ? SnackBarAction(label: 'Open', onPressed: () => DownloadConfig.openFolder(folder.uri)) : null,
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final deep = isDeep(effectiveSource());
-    return Scaffold(
+    return PopScope(
+      canPop: !_selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selecting) _clearSelection();
+      },
+      child: Scaffold(
       backgroundColor: Colors.transparent,
       extendBody: true,
       body: RefreshIndicator(
@@ -414,7 +550,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
           scrollCacheExtent: const ScrollCacheExtent.pixels(1600),
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverAppBar(pinned: true, flexibleSpace: const GlassBar(), 
+            _selecting
+                ? SliverAppBar(
+                    key: const Key('selection-app-bar'),
+                    pinned: true,
+                    flexibleSpace: const GlassBar(),
+                    leading: IconButton(icon: const Icon(Icons.close), tooltip: 'Cancel selection', onPressed: _clearSelection),
+                    title: Text('${_selected.length} selected'),
+                    actions: [
+                      IconButton(icon: const Icon(Icons.select_all), tooltip: 'Select all', onPressed: _selectAllVisible),
+                      IconButton(icon: const Icon(Icons.clear_all), tooltip: 'Clear', onPressed: _clearSelection),
+                      IconButton(icon: const Icon(Icons.download), tooltip: 'Download selected', onPressed: _downloadSelected),
+                    ],
+                  )
+                : SliverAppBar(pinned: true, flexibleSpace: const GlassBar(), 
         leading: widget.leading,
         title: TitleButton(widget.title ?? 'Hobee', onTap: widget.onTitleTap),
         actions: [
@@ -462,9 +611,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     final i = s.idx[j];
                     final e = entries[i];
                     final dup = copies[e.post.id];
+                    final isSel = _selected.contains(e.post.id);
                     return GestureDetector(
-                      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Viewer(entries: entries, start: i))),
-                      onLongPress: () => showTileMenu(context, e.post, e.item, dup),
+                      onTap: () => _selecting ? _toggleSelect(e.post.id) : Navigator.push(context, MaterialPageRoute(builder: (_) => Viewer(entries: entries, start: i))),
+                      onLongPress: () => _toggleSelect(e.post.id),
                       child: Padding(
                         padding: const EdgeInsets.all(1),
                         child: Stack(fit: StackFit.expand, children: [
@@ -484,6 +634,26 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           if (e.post.media.length > 1)
                             const Positioned(left: 4, top: 4, child: _Badge(Icons.collections_rounded)),
                           if (dup != null && e.index == 0) Positioned(right: 4, bottom: 4, child: DupBadge(dup.length)),
+                          if (_selecting)
+                            Positioned.fill(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: isSel ? cs.primary.withValues(alpha: 0.25) : Colors.black26,
+                                  border: isSel ? Border.all(color: cs.primary, width: 3) : null,
+                                ),
+                                child: Align(
+                                  alignment: Alignment.topRight,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(4),
+                                    child: Icon(
+                                      isSel ? Icons.check_circle : Icons.radio_button_unchecked,
+                                      color: isSel ? cs.primary : Colors.white70,
+                                      size: 22,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                         ]),
                       ),
                     );
@@ -524,6 +694,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 }

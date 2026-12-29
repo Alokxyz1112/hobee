@@ -1,4 +1,3 @@
-import 'error_text.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
@@ -7,11 +6,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
 import 'auth.dart';
 import 'db.dart';
+import 'error_text.dart';
+import 'filters.dart';
 import 'find.dart';
+import 'guest_reddit.dart';
 import 'models.dart';
 import 'public_sources.dart';
+import 'web_session.dart';
 
-const appVersion = '1.7.0';
+const appVersion = '1.7.1';
 const _ua = 'android:com.alok.hobee:v$appVersion (gallery app)';
 
 /// Archive providers. Order + enabled state are user-configurable in Settings.
@@ -19,11 +22,98 @@ enum ArchiveProvider { pullpush, arcticShift }
 
 const archiveLabels = {ArchiveProvider.pullpush: 'PullPush', ArchiveProvider.arcticShift: 'Arctic Shift'};
 
+/// Tracks temporary outages for archive providers (e.g. Arctic Shift returning 301 loops / 5xx)
+/// so pages skip a downed provider quickly instead of stalling, then quietly recheck it in the background.
+class ArchiveHealth {
+  static const cooldown = Duration(minutes: 20);
+  static final _downUntil = <ArchiveProvider, DateTime>{};
+  static final _recheckTimers = <ArchiveProvider, Timer>{};
+  static final _reasons = <ArchiveProvider, String>{};
+
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
+
+  @visibleForTesting
+  static Future<bool> Function(ArchiveProvider p)? probeOverride;
+
+  static bool isDown(ArchiveProvider p) {
+    final u = _downUntil[p];
+    if (u == null) return false;
+    if (now().isBefore(u)) return true;
+    _downUntil.remove(p);
+    _reasons.remove(p);
+    return false;
+  }
+
+  static DateTime? downUntil(ArchiveProvider p) => _downUntil[p];
+  static String? reason(ArchiveProvider p) => _reasons[p];
+
+  static void markDown(ArchiveProvider p, String why, {bool scheduleRecheck = true}) {
+    _downUntil[p] = now().add(cooldown);
+    _reasons[p] = why;
+    if (scheduleRecheck && p == ArchiveProvider.arcticShift) {
+      _recheckTimers[p]?.cancel();
+      _recheckTimers[p] = Timer(cooldown, () => _quietRecheck(p));
+    }
+  }
+
+  static void markUp(ArchiveProvider p) {
+    _downUntil.remove(p);
+    _reasons.remove(p);
+    _recheckTimers.remove(p)?.cancel();
+  }
+
+  static void reset([ArchiveProvider? p]) {
+    if (p != null) {
+      markUp(p);
+      return;
+    }
+    _downUntil.clear();
+    _reasons.clear();
+    for (final t in _recheckTimers.values) {
+      t.cancel();
+    }
+    _recheckTimers.clear();
+  }
+
+  static Future<bool> _quietRecheck(ArchiveProvider p) async {
+    try {
+      if (probeOverride != null) {
+        final ok = await probeOverride!(p);
+        if (ok) markUp(p);
+        return ok;
+      }
+      if (p == ArchiveProvider.arcticShift) {
+        final u = Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/posts/search', {'subreddit': 'pics', 'limit': '1'});
+        final r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
+        if (r.statusCode == 200 && !r.body.trimLeft().startsWith('<')) {
+          markUp(p);
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+}
+
+/// Resets every live and archive cooldown ("Try live again" / Settings).
+void resetAllLiveGates() {
+  LiveGate.reset();
+  Redlib.clearCooldown();
+  RedditRss.clearCooldown();
+  GuestReddit.reset();
+  ArchiveHealth.reset();
+}
+
 class ArchiveConfig {
-  /// Arctic Shift first: it is the freshest archive. PullPush answers free traffic again (checked 2026-12-09)
-  /// and fills gaps, so it is on by default as the second source.
+  static const defaultArcticShiftHost = 'arctic-shift.photon-reddit.com';
+
+  /// Arctic Shift stays in the backend (skipped quickly when down, auto-resumes when back).
+  /// PullPush answers free traffic (slower, 35 s timeout) and carries archive reads when Arctic Shift is down.
   static final order = ValueNotifier<List<ArchiveProvider>>([ArchiveProvider.arcticShift, ArchiveProvider.pullpush]);
   static final enabled = ValueNotifier<Set<ArchiveProvider>>({ArchiveProvider.arcticShift, ArchiveProvider.pullpush});
+  static final arcticShiftHost = ValueNotifier<String>(defaultArcticShiftHost);
+
   /// Optional paid PullPush key; sent as a header only when set.
   static final pullpushKey = ValueNotifier<String>('');
 
@@ -39,14 +129,12 @@ class ArchiveConfig {
     }
     final e = sp.getStringList('archEnabled');
     if (e != null) enabled.value = ArchiveProvider.values.where((p) => e.contains(p.name)).toSet();
-    // One-time migration (1.3.2): switch PullPush off for existing installs.
     if (sp.getBool('ppOff132') != true) {
       enabled.value = {...enabled.value}..remove(ArchiveProvider.pullpush);
       if (enabled.value.isEmpty) enabled.value = {ArchiveProvider.arcticShift};
       await sp.setBool('ppOff132', true);
       await sp.setStringList('archEnabled', enabled.value.map((p) => p.name).toList());
     }
-    // One-time migration (1.7.0): archives are the main source now, so both run, Arctic Shift first.
     if (sp.getBool('archFirst170') != true) {
       enabled.value = {...enabled.value, ArchiveProvider.arcticShift, ArchiveProvider.pullpush};
       order.value = [ArchiveProvider.arcticShift, ...order.value.where((p) => p != ArchiveProvider.arcticShift)];
@@ -54,6 +142,17 @@ class ArchiveConfig {
       await save();
     }
     pullpushKey.value = sp.getString('pullpushKey') ?? '';
+    final host = (sp.getString('arcticShiftHost') ?? defaultArcticShiftHost).trim();
+    arcticShiftHost.value = host.isEmpty ? defaultArcticShiftHost : host;
+  }
+
+  static Future<void> setArcticShiftHost(String h) async {
+    var clean = h.trim().replaceFirst(RegExp(r'^https?://'), '').replaceAll(RegExp(r'/.*$'), '');
+    if (clean.isEmpty) clean = defaultArcticShiftHost;
+    arcticShiftHost.value = clean;
+    ArchiveHealth.reset(ArchiveProvider.arcticShift);
+    final sp = await SharedPreferences.getInstance();
+    await sp.setString('arcticShiftHost', clean);
   }
 
   static Future<void> setPullpushKey(String k) async {
@@ -74,11 +173,11 @@ final archiveNote = ValueNotifier<String?>(null);
 
 /// Per-provider result of the last archive page, for precise status text.
 class ProviderStatus {
-  final ArchiveProvider? provider; // null = Reddit public listing
+  final ArchiveProvider? provider; // null = Reddit live listing
   final int? count; // posts returned (null on error)
   final String? error; // short reason, e.g. 'blocked (rate-limited)'
   final String? detail; // raw error for the expandable detail
-  final String? name; // label override for no-login sources (RSS, Redlib)
+  final String? name; // label override for live sources (Signed-in, Guest OAuth, JSON, RSS, Redlib)
   const ProviderStatus(this.provider, {this.count, this.error, this.detail, this.name});
   bool get ok => error == null;
   String get label => name ?? (provider == null ? 'Reddit public' : archiveLabels[provider]!);
@@ -123,8 +222,8 @@ const liveBlocked = 'live blocked', livePaused = 'live paused';
 
 bool isLiveBlockedStatus(ProviderStatus s) => s.provider == null && (s.error == liveBlocked || s.error == livePaused);
 
-/// Live sources (Reddit JSON, RSS, Redlib) shown as one row: the working one if any answered, otherwise a single
-/// calm "blocked" row whose detail keeps every source's raw reason.
+/// Live sources (Signed-in, Guest OAuth, Reddit JSON, RSS, Redlib) shown as one row: the working one if any answered,
+/// otherwise a single calm "blocked" row whose detail keeps every source's raw reason.
 List<ProviderStatus> collapseLive(List<ProviderStatus> live) {
   if (live.isEmpty) return live;
   final ok = live.where((s) => s.ok).toList();
@@ -136,13 +235,11 @@ List<ProviderStatus> collapseLive(List<ProviderStatus> live) {
 
 class Archive {
   static final Map<String, DateTime> _last = {};
-
   static final Map<String, Future<void>> _gate = {};
 
-  /// ~1 request/second per host. Calls are queued, so parallel callers (archive page, profile query, user stats,
-  /// karma) no longer read the same timestamp and fire together. Arctic Shift answers such bursts with
-  /// HTTP 422 'Timeout. Maybe slow down a bit', which left the profile with no posts and no stats.
-  /// Tests turn this off: widget tests run on a fake clock, so real-time pacing would leave timers pending.
+  static const arcticTimeout = Duration(seconds: 12);
+  static const pullpushTimeout = Duration(seconds: 35);
+
   @visibleForTesting
   static bool pacing = true;
 
@@ -166,40 +263,68 @@ class Archive {
   static bool isSlowDown(int code, String body) =>
       (code == 422 || code == 503 || code == 200) && body.length < 400 && body.contains('slow down');
 
-  /// [retries] > 0 also retries timeouts, network errors and 5xx with exponential backoff
-  /// (used for deep account paging, where one hiccup must not stop the whole history).
-  static Future<List<Map<String, dynamic>>> _getJsonList(Uri u, {bool retry429 = false, Map<String, String> extra = const {}, int retries = 0, bool retrySlow = true}) async {
+  static bool _isRedirectLoopError(Object e) {
+    final s = '$e'.toLowerCase();
+    return s.contains('redirect loop') || s.contains('max redirects');
+  }
+
+  /// [retries] > 0 retries timeouts, network errors and 5xx with exponential backoff.
+  /// Redirect loops fail fast so a downed host never stalls the app.
+  static Future<List<Map<String, dynamic>>> _getJsonList(
+    Uri u, {
+    bool retry429 = false,
+    Map<String, String> extra = const {},
+    int retries = 0,
+    bool retrySlow = true,
+    Duration timeout = const Duration(seconds: 20),
+    bool failFastOn5xx = false,
+  }) async {
     final maxAttempts = retries > 0 ? retries + 1 : 2;
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
       final last = attempt == maxAttempts - 1;
-      Duration backoff() => Duration(seconds: (2 << attempt).clamp(2, 30));
+      Duration backoff() => Duration(seconds: (2 << attempt).clamp(2, 16));
       await _pace(u.host);
       final http.Response r;
       try {
-        r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json', ...extra}).timeout(const Duration(seconds: 20));
+        r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json', ...extra}).timeout(timeout);
       } on TimeoutException {
-        if (retries > 0 && !last) { await Future.delayed(backoff()); continue; }
-        throw _Unavailable('timed out', 'No response in 20 s from ${u.host}');
+        if (retries > 0 && !last) {
+          await Future.delayed(backoff());
+          continue;
+        }
+        throw _Unavailable('timed out', 'No response in ${timeout.inSeconds} s from ${u.host}');
       } catch (e) {
-        if (retries > 0 && !last) { await Future.delayed(backoff()); continue; }
+        if (_isRedirectLoopError(e)) {
+          throw _Unavailable('temporarily down (redirect loop)', 'Redirect loop from $u');
+        }
+        if (retries > 0 && !last) {
+          await Future.delayed(backoff());
+          continue;
+        }
         throw _Unavailable('network error', '$e');
       }
       final ct = r.headers['content-type'] ?? '';
       if (r.statusCode == 429 && (retry429 || retries > 0) && !last) {
-        // Respect the server's reset hint (seconds); cap the wait.
         final reset = int.tryParse(r.headers['x-ratelimit-reset'] ?? '') ?? backoff().inSeconds;
-        await Future.delayed(Duration(seconds: reset.clamp(1, 15)));
+        await Future.delayed(Duration(seconds: reset.clamp(1, 12)));
         continue;
       }
-      if (r.statusCode >= 500 && retries > 0 && !last) { await Future.delayed(backoff()); continue; }
+      if (r.statusCode >= 500 && !failFastOn5xx && retries > 0 && !last) {
+        await Future.delayed(backoff());
+        continue;
+      }
       if (isSlowDown(r.statusCode, r.body)) {
-        if (!last && retrySlow) { await Future.delayed(backoff()); continue; }
+        if (!last && retrySlow) {
+          await Future.delayed(backoff());
+          continue;
+        }
         throw _Unavailable('busy (asked to slow down)', 'HTTP ${r.statusCode} from $u\n${_bodySnippet(r.body)}');
       }
       final detail = 'HTTP ${r.statusCode} from $u\n${_bodySnippet(r.body)}';
       if (r.statusCode == 429) throw _Unavailable('blocked (rate-limited)', detail);
       if (r.statusCode == 403) throw _Unavailable('blocked (HTTP 403)', detail);
-      if (r.statusCode >= 500) throw _Unavailable('server error (HTTP ${r.statusCode})', detail);
+      if (r.statusCode >= 500) throw _Unavailable('temporarily down (HTTP ${r.statusCode})', detail);
+      if (r.statusCode == 301 || r.statusCode == 302) throw _Unavailable('temporarily down (HTTP ${r.statusCode})', detail);
       if (r.statusCode != 200) throw _Unavailable('HTTP ${r.statusCode}', detail);
       if (ct.contains('html') || r.body.trimLeft().startsWith('<')) throw _Unavailable('blocked (HTML page instead of JSON)', detail);
       final Object? j;
@@ -210,7 +335,6 @@ class Archive {
       }
       if (j is! Map) throw _Unavailable('unexpected response', detail);
       final data = j['data'];
-      // A valid empty result ("data": [] or null with no error) is NOT an outage.
       if (data == null && j['error'] == null) return [];
       if (data is! List) throw _Unavailable(j['error'] != null ? '${j['error']}' : 'unexpected response', detail);
       return data.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
@@ -218,15 +342,8 @@ class Archive {
     throw _Unavailable('blocked (rate-limited)', 'HTTP 429 repeatedly from ${u.host}');
   }
 
-  /// Author query, plus (Arctic Shift, no sub filter) the user's own profile subreddit `u_NAME`:
-  /// profile posts whose author was later set to [deleted] are only reachable that way.
   static const _pageSize = 100;
 
-  /// Author query, plus (Arctic Shift, no sub filter) the user's own profile subreddit `u_NAME`:
-  /// profile posts whose author was later set to [deleted] are only reachable that way.
-  /// Returns the merged rows and this provider's next `before` cursor (epoch seconds): the newest
-  /// "oldest timestamp" among sub-queries that returned a FULL page. Using the overall oldest row
-  /// would skip a gap when one sub-query reaches much further back than the other. null = exhausted.
   static Future<(List<Map<String, dynamic>>, int?)> _queryAll(ArchiveProvider p, String name, String? sub, int? before) async {
     final rows = await _query(p, name, sub, before);
     int? next = _cursorOf(rows);
@@ -244,42 +361,80 @@ class Archive {
     return (rows, next);
   }
 
-  /// Oldest timestamp of a full page (more may exist before it); null when the page was short (end).
   @visibleForTesting
   static int? cursorOfForTest(List<Map<String, dynamic>> rows) => _cursorOf(rows);
 
   static int? _cursorOf(List<Map<String, dynamic>> rows) {
     if (rows.length < _pageSize) return null;
     final t = rows.map(_ts).where((t) => t > 0).fold<int?>(null, (a, b) => a == null || b < a ? b : a);
-    // `before` is exclusive: +1 re-reads the oldest second so posts sharing it are not skipped
-    // (duplicates merge by id; the caller forces progress if a page doesn't move the cursor).
     return t == null ? null : t + 1;
   }
 
-  static Future<List<Map<String, dynamic>>> _query(ArchiveProvider p, String name, String? sub, int? before) {
+  static Future<List<Map<String, dynamic>>> _query(ArchiveProvider p, String name, String? sub, int? before, {bool ignoreCooldown = false}) async {
+    if (!ignoreCooldown && ArchiveHealth.isDown(p)) {
+      final until = ArchiveHealth.downUntil(p);
+      throw _Unavailable(
+        'temporarily down',
+        'Skipped ${archiveLabels[p]} (rechecking after ${shortTime(until ?? DateTime.now())})',
+      );
+    }
     switch (p) {
       case ArchiveProvider.pullpush:
-        return _getJsonList(Uri.https('api.pullpush.io', '/reddit/search/submission/', {
-          'author': name, 'size': '100', 'sort': 'desc', 'sort_type': 'created_utc',
-          'subreddit': ?sub,
-          if (before != null) 'before': '$before',
-        }), extra: ArchiveConfig.pullpushKey.value.isEmpty ? const {} : {'Authorization': 'Bearer ${ArchiveConfig.pullpushKey.value}', 'X-API-Key': ArchiveConfig.pullpushKey.value});
+        try {
+          final rows = await _getJsonList(
+            Uri.https('api.pullpush.io', '/reddit/search/submission/', {
+              if (name.isNotEmpty) 'author': name,
+              'size': '100',
+              'sort': 'desc',
+              'sort_type': 'created_utc',
+              'subreddit': ?sub,
+              if (before != null) 'before': '$before',
+            }),
+            extra: ArchiveConfig.pullpushKey.value.isEmpty
+                ? const {}
+                : {'Authorization': 'Bearer ${ArchiveConfig.pullpushKey.value}', 'X-API-Key': ArchiveConfig.pullpushKey.value},
+            timeout: pullpushTimeout,
+            retries: 1,
+          );
+          ArchiveHealth.markUp(ArchiveProvider.pullpush);
+          return rows;
+        } on _Unavailable {
+          rethrow;
+        }
       case ArchiveProvider.arcticShift:
-        return _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/posts/search', {
-          if (name.isNotEmpty) 'author': name, 'limit': '100', 'sort': 'desc',
-          'subreddit': ?sub,
-          if (before != null) 'before': '$before',
-        }), retry429: true, retries: 3);
+        try {
+          final rows = await _getJsonList(
+            Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/posts/search', {
+              if (name.isNotEmpty) 'author': name,
+              'limit': '100',
+              'sort': 'desc',
+              'subreddit': ?sub,
+              if (before != null) 'before': '$before',
+            }),
+            retry429: true,
+            retries: 0,
+            timeout: arcticTimeout,
+            failFastOn5xx: true,
+          );
+          ArchiveHealth.markUp(ArchiveProvider.arcticShift);
+          return rows;
+        } on _Unavailable catch (e) {
+          if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+            ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+          }
+          rethrow;
+        }
     }
   }
 
   /// Settings 'Test archives': one small request per provider; returns a human-readable line each.
   static Future<List<String>> test({String author = 'spez'}) async {
+    ArchiveHealth.reset();
     final out = <String>[];
     for (final p in ArchiveProvider.values) {
       final sw = Stopwatch()..start();
       try {
-        final rows = await _query(p, author, null, null);
+        final rows = await _query(p, author, null, null, ignoreCooldown: true);
         out.add('${archiveLabels[p]}: OK (HTTP 200, ${rows.length} posts for u/$author, ${sw.elapsedMilliseconds} ms)');
       } on _Unavailable catch (e) {
         out.add('${archiveLabels[p]}: ${e.why}\n${e.detail}');
@@ -297,35 +452,24 @@ class Archive {
     final (name, sub) = deepParts(source);
     final (mainCur, done) = await Db.cursor(source);
     if (done && !fromStart) return -1;
-    // Archive `before` cursor lives under its own key so the live Reddit cursor can keep paging
-    // after the archives run out (and vice versa). Older installs stored it under [source].
     final archKey = 'arch|$source';
     var (archCur, archDone) = await Db.cursor(archKey);
     if (archCur == null && !archDone) {
       final (legacy, _) = await Db.cursor(source);
       if (int.tryParse(legacy ?? '') != null) archCur = legacy;
     }
-    // Refresh (fromStart) re-reads the newest page but keeps the saved paging position.
     final keepPos = fromStart && (archCur != null || archDone);
     final before = fromStart ? null : int.tryParse(archCur ?? '');
     final providers = archDone && !fromStart ? <ArchiveProvider>[] : ArchiveConfig.order.value.where(ArchiveConfig.enabled.value.contains).toList();
     final byId = <String, Map<String, dynamic>>{};
     final nextPer = <int>[];
     final statuses = <ProviderStatus>[];
-    // Live Reddit page and every archive host run at the same time (each host keeps its own pacing).
     final liveF = _livePage(source, name, sub, fromStart);
-    liveF.then((_) {}, onError: (_) {}); // handled when awaited below; avoids an unhandled-error report meanwhile
+    liveF.then((_) {}, onError: (_) {});
     Future<(ArchiveProvider, List<Map<String, dynamic>>, int?, Object?)> one(ArchiveProvider p) async {
       try {
-        // Cap each host so one slow or dead archive can't keep the page spinning for minutes.
-        final cap = Duration(seconds: p == providers.first ? 60 : 25);
-        Future<(List<Map<String, dynamic>>, int?)> run() async {
-          var (rows, pNext) = await _queryAll(p, name, sub, before);
-          if (rows.isEmpty && before == null && name != name.toLowerCase()) (rows, pNext) = await _queryAll(p, name.toLowerCase(), sub, before);
-          return (rows, pNext);
-        }
-        final (rows, pNext) = await run().timeout(cap, onTimeout: () => throw _Unavailable('timed out', '${p.name} took over ${cap.inSeconds} s'));
-        return (p, rows, pNext, null);
+        final (rows, next) = await _queryAll(p, name, sub, before);
+        return (p, rows, next, null);
       } catch (e) {
         return (p, <Map<String, dynamic>>[], null, e);
       }
@@ -335,7 +479,6 @@ class Archive {
       try {
         if (err != null) throw err;
         var rows = rows0;
-        // Exact (case-insensitive) author match; drops any fuzzy/partial matches.
         rows = rows.where((r) => '${r['author'] ?? ''}'.toLowerCase() == name.toLowerCase() || r['author'] == '[deleted]' ||
             '${r['subreddit'] ?? ''}'.toLowerCase() == 'u_${name.toLowerCase()}').toList();
         for (final r in rows) {
@@ -352,17 +495,16 @@ class Archive {
       }
     }
     final bad0 = statuses.where((s) => !s.ok).length;
-    // Live Reddit (OAuth when logged in, else the public JSON listing): marks posts still present
-    // and covers very recent posts the archives haven't ingested yet.
-    // Capped: a stalled Reddit/RSS/Redlib request must never keep the profile spinning.
-    final (liveIds, liveStatuses, liveDone) = await liveF.timeout(const Duration(seconds: 30),
-        onTimeout: () => (<String>{}, [const ProviderStatus(null, name: liveLabel, error: 'timed out', detail: 'No live listing in 30 s')], false));
+    final (liveIds, liveStatuses, liveDone) = await liveF.timeout(
+      const Duration(seconds: 35),
+      onTimeout: () => (<String>{}, [const ProviderStatus(null, name: liveLabel, error: 'timed out', detail: 'No live listing in 35 s')], false),
+    );
     statuses.addAll(collapseLive(liveStatuses));
     archiveStatus.value = statuses;
     final bad = statuses.where((s) => !s.ok).toList();
     archiveNote.value = bad.isEmpty ? null : bad.map((s) => '${s.label}: ${s.error}').join(' · ');
     if (providers.isNotEmpty && bad0 == providers.length && liveIds.isEmpty) {
-      throw ArchiveError('The archives are not answering right now. Give it a minute and tap Retry.');
+      throw ArchiveError('No sources answered right now. Give it a moment and tap Retry.');
     }
 
     final known = await Db.liveIds(source);
@@ -372,20 +514,14 @@ class Archive {
       final p = Post.fromJson(r);
       if (p != null) posts.add(p);
     }
-    // Full archive JSON may replace thin RSS/Redlib copies (keeps the live flag set above).
     final thin = await Db.thinIds(source);
     await Db.savePosts(source, posts.where((p) => !known.contains(p.id) || thin.contains(p.id)).toList());
-    // Archive cursor advances when at least one provider answered (a rate-limited PullPush must not
-    // freeze paging on the same page). If every provider failed, the old cursor is kept for a retry
-    // and the search is NOT marked finished.
     final archOk = statuses.where((s) => s.provider != null && s.ok).isNotEmpty;
     if (keepPos) {
       // leave archive cursor as saved
     } else if (providers.isNotEmpty && archOk) {
-      // Newest of each provider's full-page oldest, so no provider skips a gap (dupes merge by id).
       final next = nextPer.isEmpty ? null : nextPer.reduce((a, b) => a > b ? a : b);
       if (next != null && before != null && next >= before) {
-        // Safety: a cursor that doesn't move would return the same page forever.
         await Db.setCursor(archKey, '${before - 1}');
       } else {
         await Db.setCursor(archKey, next == null ? null : '$next');
@@ -394,54 +530,125 @@ class Archive {
     } else if (providers.isEmpty) {
       archDone = true;
     }
-    // Whole deep source is finished only when the archives AND the live listing are exhausted.
     if (!fromStart || mainCur == null) await Db.setCursor(source, archDone && liveDone ? null : 'more');
     return posts.length;
   }
 
-  /// Live page. Logged in: oauth.reddit.com (most reliable). Logged out, in order with fallback:
-  /// Reddit public JSON -> Reddit RSS -> Redlib instance (auto-fallback across instances).
-  /// All share one t3_ "after" cursor so paging continues whichever source answers.
-  /// Third value: true when the live listing has no further pages (or no live source answered).
+  /// Live page. Priority order:
+  /// 1) Signed-in session (WebView cookies/token_v2, or legacy OAuth) -> graceful fallback on error
+  /// 2) Guest mobile OAuth (oauth.reddit.com via anonymous Android LOID token)
+  /// 3) Direct public JSON (www.reddit.com -> old.reddit.com with browser User-Agent)
+  /// 4) Reddit RSS (www.reddit.com -> old.reddit.com)
+  /// 5) Redlib mirrors (runtime discovery + hidden-WebView Anubis solver)
   static Future<(Set<String>, List<ProviderStatus>, bool)> _livePage(String source, String name, String? sub, bool fromStart) async {
     final key = 'live|$source';
     final (after, done) = await Db.cursor(key);
     if (done && !fromStart) return (<String>{}, <ProviderStatus>[], true);
     final pageAfter = (!fromStart && after != null) ? after : null;
-    final logged = Auth.i.loggedIn;
+    final includeOver18 = !hideAdult.value;
     final statuses = <ProviderStatus>[];
     List<Map<String, dynamic>>? rows;
     String? next;
     String srcTag = 'reddit';
-    if (logged) {
+
+    // 1a) Signed-in web session (preferred when signed in; falls back gracefully on error)
+    if (RedditWebSession.i.signedIn) {
+      try {
+        final j = await RedditWebSession.i.getJson(
+          '/user/$name/submitted',
+          query: {'limit': '100', 'sort': 'new', 'after': ?pageAfter},
+          includeOver18: includeOver18,
+        );
+        final data = j['data'] as Map?;
+        if (data != null && data['children'] is List) {
+          rows = [for (final c in (data['children'] as List)) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+          next = data['after'] as String?;
+          srcTag = 'reddit';
+          final u = RedditWebSession.i.username;
+          statuses.add(ProviderStatus(null, name: u != null ? 'Reddit (u/$u)' : 'Reddit (signed in)', count: rows.length));
+        }
+      } catch (e) {
+        statuses.add(ProviderStatus(null, name: 'Reddit session', error: 'session fallback', detail: '$e'));
+      }
+      // 1b) Signed-in old.reddit.com HTML fallback if JSON was blocked
+      if (rows == null) {
+        try {
+          final html = await RedditWebSession.i.getOldRedditHtml(
+            '/user/$name/submitted/',
+            query: {'sort': 'new', 'after': ?pageAfter},
+            includeOver18: includeOver18,
+          );
+          final pg = OldRedditHtml.parse(html, name);
+          if (pg.rows.isNotEmpty) {
+            rows = pg.rows;
+            next = pg.after;
+            srcTag = 'oldReddit';
+            statuses.add(ProviderStatus(null, name: 'Old Reddit (signed in)', count: rows.length));
+          }
+        } catch (e) {
+          statuses.add(ProviderStatus(null, name: 'Old Reddit', error: 'unavailable', detail: '$e'));
+        }
+      }
+    } else if (Auth.i.loggedIn) {
       try {
         final j = await Api.get('/user/$name/submitted', {'limit': '100', 'sort': 'new', 'after': ?pageAfter});
         rows = [for (final c in (j['data']['children'] as List)) if (c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
         next = j['data']['after'] as String?;
+        statuses.add(ProviderStatus(null, name: 'Reddit OAuth', count: rows.length));
       } catch (_) {}
-    } else if (LiveGate.skip) {
-      // Reddit refused every live source a moment ago: don't wait on it again, the archives carry the page.
-      statuses.add(ProviderStatus(null, name: liveLabel, error: livePaused,
-          detail: 'Skipped. Reddit refused live requests; Hobee asks again after ${shortTime(LiveGate.until ?? DateTime.now())}.'));
+    }
+
+    if (rows == null && LiveGate.skip) {
+      statuses.add(ProviderStatus(
+        null,
+        name: liveLabel,
+        error: livePaused,
+        detail: 'Skipped. Reddit refused live requests; Hobee asks again after ${shortTime(LiveGate.until ?? DateTime.now())}.',
+      ));
       return (<String>{}, statuses, false);
-    } else {
-      // 1) Reddit public JSON
+    }
+
+    if (rows == null) {
+      // 2) Guest mobile OAuth (oauth.reddit.com via anonymous Android LOID token)
       try {
-        final j = await _publicListing(name, pageAfter);
-        rows = [for (final c in (j['data']['children'] as List)) if (c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
-        next = j['data']['after'] as String?;
-        srcTag = 'redditPublic';
-        statuses.add(ProviderStatus(null, name: 'Reddit JSON', count: rows.length));
-      } on _Unavailable catch (e) {
-        statuses.add(ProviderStatus(null, name: 'Reddit JSON', error: e.why, detail: e.detail));
+        final j = await GuestReddit.getJson(
+          '/user/$name/submitted.json',
+          query: {'limit': '100', 'sort': 'new', 'after': ?pageAfter},
+          includeOver18: includeOver18,
+        );
+        final data = j['data'] as Map?;
+        if (data != null && data['children'] is List) {
+          rows = [for (final c in (data['children'] as List)) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+          next = data['after'] as String?;
+          srcTag = 'redditPublic';
+          statuses.add(ProviderStatus(null, name: 'Reddit Live', count: rows.length));
+        }
+      } on GuestRedditException catch (e) {
+        statuses.add(ProviderStatus(null, name: 'Reddit Live', error: 'unavailable (HTTP ${e.statusCode})', detail: e.message));
       } catch (e) {
-        statuses.add(ProviderStatus(null, name: 'Reddit JSON', error: 'error', detail: '$e'));
+        statuses.add(ProviderStatus(null, name: 'Reddit Live', error: 'network error', detail: '$e'));
       }
-      // 2) Reddit RSS
+
+      // 3) Direct Reddit public JSON (www.reddit.com then old.reddit.com with browser UA)
+      if (rows == null) {
+        try {
+          final j = await _publicListing(name, pageAfter, includeOver18: includeOver18);
+          rows = [for (final c in (j['data']['children'] as List)) if (c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+          next = j['data']['after'] as String?;
+          srcTag = 'redditPublic';
+          statuses.add(ProviderStatus(null, name: 'Reddit JSON', count: rows.length));
+        } on _Unavailable catch (e) {
+          statuses.add(ProviderStatus(null, name: 'Reddit JSON', error: e.why, detail: e.detail));
+        } catch (e) {
+          statuses.add(ProviderStatus(null, name: 'Reddit JSON', error: 'error', detail: '$e'));
+        }
+      }
+
+      // 4) Reddit RSS (www.reddit.com then old.reddit.com)
       if (rows == null && RedlibConfig.rssEnabled.value) {
         try {
           await _pace('www.reddit.com');
-          final pg = await RedditRss.page(name, pageAfter, _ua);
+          final pg = await RedditRss.page(name, pageAfter, browserUserAgent);
           rows = pg.rows;
           next = pg.after;
           srcTag = 'rss';
@@ -452,10 +659,11 @@ class Archive {
           statuses.add(ProviderStatus(null, name: 'Reddit RSS', error: 'error', detail: '$e'));
         }
       }
-      // 3) Redlib
+
+      // 5) Redlib mirrors (live discovery + hidden-WebView bot-check solver)
       if (rows == null && RedlibConfig.enabled.value) {
         try {
-          final pg = await Redlib.page(name, pageAfter, _ua);
+          final pg = await Redlib.page(name, pageAfter, browserUserAgent);
           rows = pg.rows;
           next = pg.after;
           srcTag = 'redlib';
@@ -467,24 +675,24 @@ class Archive {
         }
       }
     }
-    if (!logged) {
-      if (rows != null) {
-        LiveGate.markOk();
-      } else if (statuses.any((s) => !s.ok && LiveGate.isRefusal(s.error ?? ''))) {
-        LiveGate.markBlocked();
-      }
+
+    // Only pause live Reddit if EVERY attempted live route failed with a refusal (never on a single route's refusal).
+    if (rows != null) {
+      LiveGate.markOk();
+    } else if (statuses.isNotEmpty && statuses.every((s) => !s.ok && LiveGate.isRefusal(s.error ?? ''))) {
+      LiveGate.markBlocked();
     }
+
     if (rows == null) return (<String>{}, statuses, true);
     final live = <Post>[];
     for (final d in rows) {
       if (sub != null && '${d['subreddit']}'.toLowerCase() != sub.toLowerCase()) continue;
       d['_hobee_live'] = true;
       d['_hobee_src'] = srcTag;
-      if (srcTag == 'rss' || srcTag == 'redlib') d['_hobee_thin'] = true;
+      if (srcTag == 'rss' || srcTag == 'redlib' || srcTag == 'oldReddit') d['_hobee_thin'] = true;
       final p = Post.fromJson(d);
       if (p != null) live.add(p);
     }
-    // Full Reddit JSON replaces archive copies; RSS/Redlib rows are thinner, so only add ids we don't have.
     if (srcTag == 'reddit' || srcTag == 'redditPublic') {
       await Db.savePosts(source, live);
     } else {
@@ -495,62 +703,144 @@ class Archive {
     return (live.map((p) => p.id).toSet(), statuses, fromStart && after != null ? false : next == null);
   }
 
-  /// Recent posts in a subreddit from Arctic Shift (no login, paced, 429 backoff). Used for account suggestions.
-  static Future<List<Map<String, dynamic>>> subredditPosts(String sub, {DateTime? after, DateTime? before}) {
+  /// Recent posts in a subreddit (Arctic Shift, with automatic PullPush + Live Reddit fallback when down).
+  static Future<List<Map<String, dynamic>>> subredditPosts(String sub, {DateTime? after, DateTime? before}) async {
     String day(DateTime d) => d.toIso8601String().substring(0, 10);
+    if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) {
+      try {
+        final rows = await _getJsonList(
+          Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/posts/search', {
+            'subreddit': sub,
+            'limit': '100',
+            'sort': 'desc',
+            if (after != null) 'after': day(after),
+            if (before != null) 'before': day(before),
+          }),
+          retry429: true,
+          timeout: arcticTimeout,
+          failFastOn5xx: true,
+        );
+        ArchiveHealth.markUp(ArchiveProvider.arcticShift);
+        return rows;
+      } on _Unavailable catch (e) {
+        if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+          ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+        }
+      }
+    }
+    // Fallback 1: Live Reddit (signed-in -> guest -> Redlib)
+    final live = await _liveSubListing(sub, limit: 100);
+    if (live.isNotEmpty) return live;
+    // Fallback 2: PullPush
     return _getJsonList(
-        Uri.https('arctic-shift.photon-reddit.com', '/api/posts/search', {
-          'subreddit': sub,
-          'limit': '100',
-          'sort': 'desc',
-          if (after != null) 'after': day(after),
-          if (before != null) 'before': day(before),
-        }),
-        retry429: true);
+      Uri.https('api.pullpush.io', '/reddit/search/submission/', {
+        'subreddit': sub,
+        'size': '100',
+        'sort': 'desc',
+        'sort_type': 'created_utc',
+        if (after != null) 'after': '${after.millisecondsSinceEpoch ~/ 1000}',
+        if (before != null) 'before': '${before.millisecondsSinceEpoch ~/ 1000}',
+      }),
+      timeout: pullpushTimeout,
+      retries: 1,
+    );
   }
 
-  /// One page of a subreddit's posts, newest first, from Arctic Shift. [title] is matched server side;
-  /// if the archive times out on a keyword search we retry without it and match locally.
-  /// Arctic Shift keyword search keeps timing out under load; while this is in the future, skip it.
+  static Future<List<Map<String, dynamic>>> _liveSubListing(String sub, {String sort = 'new', int limit = 100}) async {
+    final includeOver18 = !hideAdult.value;
+    if (RedditWebSession.i.signedIn) {
+      try {
+        final j = await RedditWebSession.i.getJson('/r/$sub/$sort', query: {'limit': '$limit'}, includeOver18: includeOver18);
+        final ch = j['data']?['children'];
+        if (ch is List) return [for (final c in ch) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+      } catch (_) {}
+    }
+    if (!LiveGate.skip) {
+      try {
+        final j = await GuestReddit.getJson('/r/$sub/$sort.json', query: {'limit': '$limit'}, includeOver18: includeOver18);
+        final ch = j['data']?['children'];
+        if (ch is List) return [for (final c in ch) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+      } catch (_) {}
+      try {
+        final pg = await Redlib.subPage(sub, null, browserUserAgent, sort: sort);
+        if (pg.rows.isNotEmpty) return pg.rows;
+      } catch (_) {}
+    }
+    return const [];
+  }
+
   static DateTime? _titleOffUntil;
   @visibleForTesting
   static void resetKeywordState() => _titleOffUntil = null;
 
-  /// Page size for keyword queries: big title searches time out on the archive, smaller pages usually finish.
   static const keywordLimit = 50;
 
+  /// One page of a subreddit's posts, newest first. Uses Arctic Shift when up, falling back cleanly
+  /// to PullPush (with server/local keyword matching) and Live Reddit when Arctic Shift is down.
   static Future<List<Map<String, dynamic>>> subPage(String sub, {String? title, String? author, int? after, int? before}) async {
-    Uri u(String? t) {
-      final kw = t != null && t.isNotEmpty;
-      return Uri.https('arctic-shift.photon-reddit.com', '/api/posts/search', {
+    final keyword = title != null && title.isNotEmpty;
+
+    if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) {
+      Uri u(String? t) {
+        final kw = t != null && t.isNotEmpty;
+        return Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/posts/search', {
+          'subreddit': sub,
+          'limit': kw ? '$keywordLimit' : '100',
+          if (!kw) 'sort': 'desc',
+          if (kw) 'title': t,
+          if (author != null && author.isNotEmpty) 'author': author,
+          if (after != null) 'after': '$after',
+          if (before != null) 'before': '$before',
+        });
+      }
+      final off = _titleOffUntil;
+      final skipServer = keyword && off != null && DateTime.now().isBefore(off);
+      try {
+        if (skipServer) throw _Unavailable('keyword search unavailable');
+        final rows = await _getJsonList(u(title), retry429: true, retrySlow: !keyword, timeout: arcticTimeout, failFastOn5xx: true);
+        ArchiveHealth.markUp(ArchiveProvider.arcticShift);
+        return withPageMarker(rows, keyword ? keywordLimit : 100);
+      } on _Unavailable catch (e) {
+        if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+          ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+        } else if (keyword) {
+          if (!skipServer && e.why.startsWith('busy')) _titleOffUntil = DateTime.now().add(const Duration(minutes: 10));
+          try {
+            final rows = await _getJsonList(u(null), retry429: true, timeout: arcticTimeout, failFastOn5xx: true);
+            return localKeywordPage(rows, title, 100);
+          } on _Unavailable {
+            // fall through to PullPush/Live
+          }
+        }
+      }
+    }
+
+    // Fallback 1: Live Reddit when on first page without timestamp cursor
+    if (before == null && (author == null || author.isEmpty)) {
+      final live = await _liveSubListing(sub, limit: 100);
+      if (live.isNotEmpty) {
+        return keyword ? localKeywordPage(live, title, 100) : withPageMarker(live, 100);
+      }
+    }
+
+    // Fallback 2: PullPush
+    final ppRows = await _getJsonList(
+      Uri.https('api.pullpush.io', '/reddit/search/submission/', {
         'subreddit': sub,
-        'limit': kw ? '$keywordLimit' : '100',
-        // Newest first is the default; asking for it explicitly makes keyword queries time out more often.
-        if (!kw) 'sort': 'desc',
-        if (kw) 'title': t,
+        'size': '100',
+        'sort': 'desc',
+        'sort_type': 'created_utc',
+        if (keyword) 'title': title,
         if (author != null && author.isNotEmpty) 'author': author,
         if (after != null) 'after': '$after',
         if (before != null) 'before': '$before',
-      });
-    }
-    final keyword = title != null && title.isNotEmpty;
-    final off = _titleOffUntil;
-    final skipServer = keyword && off != null && DateTime.now().isBefore(off);
-    try {
-      if (skipServer) throw _Unavailable('keyword search unavailable');
-      // A keyword query that times out server side won't succeed on retry; fall back at once.
-      final rows = await _getJsonList(u(title), retry429: true, retrySlow: !keyword);
-      return withPageMarker(rows, keyword ? keywordLimit : 100);
-    } on _Unavailable catch (e) {
-      if (!keyword) rethrow;
-      if (!skipServer && e.why.startsWith('busy')) _titleOffUntil = DateTime.now().add(const Duration(minutes: 10));
-      final rows = await _getJsonList(u(null), retry429: true);
-      return localKeywordPage(rows, title, 100);
-    }
+      }),
+      timeout: pullpushTimeout,
+      retries: 1,
+    );
+    return withPageMarker(ppRows, 100);
   }
 
-  /// Pure: keeps rows matching [query] in any searchable field (title, text, sub, author, flair, domain, link),
-  /// case and accent insensitive with light typo tolerance, and tags the page so paging carries on.
   static List<Map<String, dynamic>> localKeywordPage(List<Map<String, dynamic>> rows, String query, int limit) {
     final terms = queryTerms(query);
     final kept = rows.where((r) {
@@ -561,8 +851,6 @@ class Archive {
     return _mark(kept, rows, limit);
   }
 
-  /// Pure: adds a cursor row ('_hobee_cursor', '_hobee_full') when the server page was full, so the
-  /// caller knows older pages exist even if few rows were kept.
   static List<Map<String, dynamic>> withPageMarker(List<Map<String, dynamic>> rows, int limit) => _mark([...rows], rows, limit);
 
   static List<Map<String, dynamic>> _mark(List<Map<String, dynamic>> kept, List<Map<String, dynamic>> rows, int limit) {
@@ -573,8 +861,14 @@ class Archive {
 
   /// Public user stats from Arctic Shift (_meta: karma, post/comment counts, first and last seen).
   static Future<Map?> userStats(String name) async {
+    if (ArchiveHealth.isDown(ArchiveProvider.arcticShift)) return null;
     try {
-      final rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author': name, 'limit': '5'}), retry429: true);
+      final rows = await _getJsonList(
+        Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/users/search', {'author': name, 'limit': '5'}),
+        retry429: true,
+        timeout: arcticTimeout,
+        failFastOn5xx: true,
+      );
       for (final r in rows) {
         if ('${r['author']}'.toLowerCase() == name.toLowerCase() && r['_meta'] is Map) return r['_meta'] as Map;
       }
@@ -582,21 +876,58 @@ class Archive {
     return null;
   }
 
-  /// Search tab without login: users whose name starts with [prefix] (Arctic Shift). Short prefixes can time out
-  /// on the archive, so an exact-name lookup is the fallback. No filters of any kind are applied.
+  /// Search users: tries live Reddit (signed-in / guest) when Arctic Shift is down, else Arctic Shift.
   static Future<List<Map<String, dynamic>>> searchUsers(String prefix) async {
-    List<Map<String, dynamic>> rows;
-    try {
-      rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author_prefix': prefix, 'limit': '15'}),
-          retry429: true, retrySlow: false);
-    } on _Unavailable {
-      rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author': prefix, 'limit': '5'}),
-          retry429: true, retrySlow: false);
+    final includeOver18 = !hideAdult.value;
+    if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) {
+      try {
+        List<Map<String, dynamic>> rows;
+        try {
+          rows = await _getJsonList(
+            Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/users/search', {'author_prefix': prefix, 'limit': '15'}),
+            retry429: true,
+            retrySlow: false,
+            timeout: arcticTimeout,
+            failFastOn5xx: true,
+          );
+        } on _Unavailable {
+          rows = await _getJsonList(
+            Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/users/search', {'author': prefix, 'limit': '5'}),
+            retry429: true,
+            retrySlow: false,
+            timeout: arcticTimeout,
+            failFastOn5xx: true,
+          );
+        }
+        ArchiveHealth.markUp(ArchiveProvider.arcticShift);
+        return archiveUserRows(rows, prefix);
+      } on _Unavailable catch (e) {
+        if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+          ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+        }
+      }
     }
-    return archiveUserRows(rows, prefix);
+    // Live fallback (signed-in -> guest)
+    for (final fetcher in [
+      if (RedditWebSession.i.signedIn)
+        () => RedditWebSession.i.getJson('/users/search', query: {'q': prefix, 'limit': '15'}, includeOver18: includeOver18),
+      if (!LiveGate.skip)
+        () => GuestReddit.getJson('/users/search.json', query: {'q': prefix, 'limit': '15'}, includeOver18: includeOver18),
+    ]) {
+      try {
+        final j = await fetcher();
+        final ch = j['data']?['children'];
+        if (ch is List) {
+          return [
+            for (final c in ch)
+              if (c is Map && c['data'] is Map && c['data']['name'] is String) Map<String, dynamic>.from(c['data'])
+          ];
+        }
+      } catch (_) {}
+    }
+    return const [];
   }
 
-  /// Pure: Arctic Shift user rows -> search rows {name, posts, lastPost}, exact match first.
   @visibleForTesting
   static List<Map<String, dynamic>> archiveUserRows(List<Map<String, dynamic>> rows, String query) {
     int? n(Object? v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}');
@@ -615,31 +946,84 @@ class Archive {
     return out;
   }
 
-  /// Search tab without login: subreddits whose name starts with [prefix] (Arctic Shift). Rows already have
-  /// Reddit's own field names (display_name, subscribers, public_description, icon_img).
+  /// Search subreddits: Arctic Shift when up, falling back to Live Reddit (signed-in / guest).
   static Future<List<Map<String, dynamic>>> searchSubs(String prefix) async {
-    final rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/subreddits/search', {'subreddit_prefix': prefix, 'limit': '15'}),
-        retry429: true, retrySlow: false);
-    return [for (final r in rows) if (r['display_name'] is String) r..['_archive'] = true];
+    final includeOver18 = !hideAdult.value;
+    if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) {
+      try {
+        final rows = await _getJsonList(
+          Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/subreddits/search', {'subreddit_prefix': prefix, 'limit': '15'}),
+          retry429: true,
+          retrySlow: false,
+          timeout: arcticTimeout,
+          failFastOn5xx: true,
+        );
+        ArchiveHealth.markUp(ArchiveProvider.arcticShift);
+        return [for (final r in rows) if (r['display_name'] is String) r..['_archive'] = true];
+      } on _Unavailable catch (e) {
+        if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+          ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+        }
+      }
+    }
+    for (final fetcher in [
+      if (RedditWebSession.i.signedIn)
+        () => RedditWebSession.i.getJson('/subreddits/search', query: {'q': prefix, 'limit': '15'}, includeOver18: includeOver18),
+      if (!LiveGate.skip)
+        () => GuestReddit.getJson('/subreddits/search.json', query: {'q': prefix, 'limit': '15'}, includeOver18: includeOver18),
+    ]) {
+      try {
+        final j = await fetcher();
+        final ch = j['data']?['children'];
+        if (ch is List) {
+          return [
+            for (final c in ch)
+              if (c is Map && c['data'] is Map && c['data']['display_name'] is String) Map<String, dynamic>.from(c['data'])
+          ];
+        }
+      } catch (_) {}
+    }
+    return const [];
   }
 
-  /// Subreddit name suggestions by prefix (Arctic Shift).
   static Future<List<String>> subNames(String prefix) async {
     if (prefix.length < 2) return [];
-    final rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/subreddits/search',
-        {'subreddit_prefix': prefix, 'limit': '8', 'fields': 'display_name'}));
-    return [for (final r in rows) if (r['display_name'] != null) '${r['display_name']}'];
+    final subs = await searchSubs(prefix);
+    return [for (final r in subs) if (r['display_name'] != null) '${r['display_name']}'].take(8).toList();
   }
 
-  /// A user's recent posts from Arctic Shift (one page). Used for suggestion previews.
-  static Future<List<Map<String, dynamic>>> userPosts(String name, {int limit = 60}) => _getJsonList(
-      Uri.https('arctic-shift.photon-reddit.com', '/api/posts/search', {'author': name, 'limit': '$limit', 'sort': 'desc'}),
-      retry429: true);
+  /// A user's recent posts (Arctic Shift -> PullPush fallback).
+  static Future<List<Map<String, dynamic>>> userPosts(String name, {int limit = 60}) async {
+    if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) {
+      try {
+        return await _getJsonList(
+          Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/posts/search', {'author': name, 'limit': '$limit', 'sort': 'desc'}),
+          retry429: true,
+          timeout: arcticTimeout,
+          failFastOn5xx: true,
+        );
+      } on _Unavailable catch (e) {
+        if (e.why.contains('temporarily down') || e.why.contains('network error') || e.why.contains('timed out')) {
+          ArchiveHealth.markDown(ArchiveProvider.arcticShift, e.why);
+        }
+      }
+    }
+    return _getJsonList(
+      Uri.https('api.pullpush.io', '/reddit/search/submission/', {'author': name, 'size': '$limit', 'sort': 'desc', 'sort_type': 'created_utc'}),
+      timeout: pullpushTimeout,
+      retries: 1,
+    );
+  }
 
-  /// Karma from Arctic Shift's public user stats: (post, comment, total), null if unknown.
   static Future<(int, int, int)?> karma(String name) async {
+    if (ArchiveHealth.isDown(ArchiveProvider.arcticShift)) return null;
     try {
-      final rows = await _getJsonList(Uri.https('arctic-shift.photon-reddit.com', '/api/users/search', {'author': name, 'limit': '5'}), retry429: true);
+      final rows = await _getJsonList(
+        Uri.https(ArchiveConfig.arcticShiftHost.value, '/api/users/search', {'author': name, 'limit': '5'}),
+        retry429: true,
+        timeout: arcticTimeout,
+        failFastOn5xx: true,
+      );
       for (final r in rows) {
         if ('${r['author']}'.toLowerCase() != name.toLowerCase()) continue;
         final m = r['_meta'];
@@ -651,68 +1035,120 @@ class Archive {
     return null;
   }
 
-  /// Public about.json: karma, adult profile flag, suspended. Null when Reddit blocks the read.
+  /// User about.json: signed-in session -> guest OAuth -> public JSON.
   static Future<({int post, int comment, int total, bool nsfw, bool suspended})?> about(String name) async {
-    if (!Auth.i.loggedIn && LiveGate.skip) return null;
-    try {
-      final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
-      await _pace(u.host);
-      final r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 12));
-      if (r.statusCode == 404) return (post: 0, comment: 0, total: 0, nsfw: false, suspended: true);
-      if (r.statusCode != 200 || r.body.trimLeft().startsWith('<')) return null;
-      final d = (jsonDecode(r.body) as Map)['data'] as Map?;
-      if (d == null) return null;
-      int n(Object? v) => v is num ? v.toInt() : 0;
-      final sub = d['subreddit'];
-      return (
-        post: n(d['link_karma']),
-        comment: n(d['comment_karma']),
-        total: d['total_karma'] != null ? n(d['total_karma']) : n(d['link_karma']) + n(d['comment_karma']),
-        nsfw: sub is Map && sub['over_18'] == true,
-        suspended: d['is_suspended'] == true,
-      );
-    } catch (_) {
-      return null;
+    Map<String, dynamic>? d;
+    if (RedditWebSession.i.signedIn) {
+      try {
+        final j = await RedditWebSession.i.getJson('/user/$name/about', includeOver18: !hideAdult.value);
+        if (j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+      } catch (_) {}
     }
+    if (d == null && !LiveGate.skip) {
+      try {
+        final j = await GuestReddit.getJson('/user/$name/about.json', includeOver18: !hideAdult.value);
+        if (j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+      } catch (_) {}
+    }
+    if (d == null && !LiveGate.skip) {
+      try {
+        final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
+        await _pace(u.host);
+        final r = await http.get(u, headers: {'User-Agent': browserUserAgent, 'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
+        if (r.statusCode == 404) return (post: 0, comment: 0, total: 0, nsfw: false, suspended: true);
+        if (r.statusCode == 200 && !r.body.trimLeft().startsWith('<')) {
+          final j = jsonDecode(r.body);
+          if (j is Map && j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+        }
+      } catch (_) {}
+    }
+    if (d == null) return null;
+    int n(Object? v) => v is num ? v.toInt() : 0;
+    final sub = d['subreddit'];
+    return (
+      post: n(d['link_karma']),
+      comment: n(d['comment_karma']),
+      total: d['total_karma'] != null ? n(d['total_karma']) : n(d['link_karma']) + n(d['comment_karma']),
+      nsfw: sub is Map && sub['over_18'] == true,
+      suspended: d['is_suspended'] == true,
+    );
   }
 
-  /// Avatar from the public about.json; null when Reddit blocks or the user has none.
+  /// Avatar from about.json: signed-in -> guest -> public JSON.
   static Future<String?> avatar(String name) async {
-    if (!Auth.i.loggedIn && LiveGate.skip) return null;
-    try {
-      final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
-      await _pace(u.host);
-      final r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 12));
-      if (r.statusCode != 200 || r.body.trimLeft().startsWith('<')) return null;
-      final d = (jsonDecode(r.body) as Map)['data'] as Map?;
-      final i = '${d?['snoovatar_img'] ?? ''}'.isNotEmpty ? '${d!['snoovatar_img']}' : '${d?['icon_img'] ?? ''}';
-      return i.isEmpty ? null : unesc(i);
-    } catch (_) {
-      return null;
+    Map<String, dynamic>? d;
+    if (RedditWebSession.i.signedIn) {
+      try {
+        final j = await RedditWebSession.i.getJson('/user/$name/about', includeOver18: !hideAdult.value);
+        if (j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+      } catch (_) {}
     }
+    if (d == null && !LiveGate.skip) {
+      try {
+        final j = await GuestReddit.getJson('/user/$name/about.json', includeOver18: !hideAdult.value);
+        if (j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+      } catch (_) {}
+    }
+    if (d == null && !LiveGate.skip) {
+      try {
+        final u = Uri.https('www.reddit.com', '/user/$name/about.json', {'raw_json': '1'});
+        await _pace(u.host);
+        final r = await http.get(u, headers: {'User-Agent': browserUserAgent, 'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
+        if (r.statusCode == 200 && !r.body.trimLeft().startsWith('<')) {
+          final j = jsonDecode(r.body);
+          if (j is Map && j['data'] is Map) d = Map<String, dynamic>.from(j['data']);
+        }
+      } catch (_) {}
+    }
+    if (d == null) return null;
+    final i = '${d['snoovatar_img'] ?? ''}'.isNotEmpty ? '${d['snoovatar_img']}' : '${d['icon_img'] ?? ''}';
+    return i.isEmpty ? null : unesc(i);
   }
 
-  /// Public, logged-out read of reddit.com/user/NAME/submitted.json. If Reddit answers 403/429/HTML
-  /// the source is simply reported unavailable; no workaround is attempted.
-  static Future<Map> _publicListing(String name, String? after) async {
-    final u = Uri.https('www.reddit.com', '/user/$name/submitted.json', {'limit': '100', 'raw_json': '1', 'sort': 'new', 'after': ?after});
-    await _pace(u.host);
-    final http.Response r;
-    try {
-      r = await http.get(u, headers: {'User-Agent': _ua, 'Accept': 'application/json'}).timeout(const Duration(seconds: 10));
-    } on TimeoutException {
-      throw _Unavailable('timed out', 'No response in 10 s from ${u.host}');
-    } catch (e) {
-      throw _Unavailable('network error', '$e');
+  /// Public, logged-out read of reddit.com/user/NAME/submitted.json (tries www.reddit.com then old.reddit.com
+  /// with a realistic mobile browser User-Agent and over18 cookie when allowed).
+  static Future<Map> _publicListing(String name, String? after, {bool includeOver18 = false}) async {
+    _Unavailable? lastErr;
+    for (final host in const ['www.reddit.com', 'old.reddit.com']) {
+      final u = Uri.https(host, '/user/$name/submitted.json', {
+        'limit': '100',
+        'raw_json': '1',
+        'sort': 'new',
+        if (includeOver18) 'include_over_18': 'on',
+        'after': ?after,
+      });
+      await _pace(u.host);
+      final http.Response r;
+      try {
+        r = await http.get(u, headers: {
+          'User-Agent': browserUserAgent,
+          'Accept': 'application/json',
+          if (includeOver18) 'Cookie': 'over18=1',
+        }).timeout(const Duration(seconds: 10));
+      } on TimeoutException {
+        lastErr = _Unavailable('timed out', 'No response in 10 s from ${u.host}');
+        continue;
+      } catch (e) {
+        lastErr = _Unavailable('network error', '$e');
+        continue;
+      }
+      final detail = 'HTTP ${r.statusCode} from $u\n${_bodySnippet(r.body)}';
+      if (r.statusCode != 200) {
+        lastErr = _Unavailable('unavailable (HTTP ${r.statusCode})', detail);
+        continue;
+      }
+      if ((r.headers['content-type'] ?? '').contains('html') || r.body.trimLeft().startsWith('<')) {
+        lastErr = _Unavailable('unavailable (HTML page)', detail);
+        continue;
+      }
+      final j = jsonDecode(r.body);
+      if (j is! Map || j['data'] is! Map) {
+        lastErr = _Unavailable('unexpected response', detail);
+        continue;
+      }
+      return j;
     }
-    final detail = 'HTTP ${r.statusCode} from $u\n${_bodySnippet(r.body)}';
-    if (r.statusCode != 200) throw _Unavailable('unavailable (HTTP ${r.statusCode})', detail);
-    if ((r.headers['content-type'] ?? '').contains('html') || r.body.trimLeft().startsWith('<')) {
-      throw _Unavailable('unavailable (HTML page)', detail);
-    }
-    final j = jsonDecode(r.body);
-    if (j is! Map || j['data'] is! Map) throw _Unavailable('unexpected response', detail);
-    return j;
+    throw lastErr ?? _Unavailable('unavailable', 'Reddit JSON hosts failed');
   }
 }
 

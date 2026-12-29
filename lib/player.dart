@@ -56,17 +56,39 @@ String fmtDur(Duration d) {
   return h > 0 ? '$h:${two(m)}:${two(ss)}' : '$m:${two(ss)}';
 }
 
-/// Sources to try in order: HLS (has sound) or the resolved mp4, then the plain mp4, then Reddit's preview clip.
-Future<List<(String, bool)>> videoSources(MediaItem it) async {
-  final out = <(String, bool)>[];
+/// Sources to try in order for sound + reliability:
+/// 1) HLSPlaylist.m3u8 (audio + adaptive bitrate)
+/// 2) DASHPlaylist.mpd (audio fallback for older/archive v.redd.it videos)
+/// 3) Resolved direct mp4 (RedGIFs, Streamable, Imgur .gifv -> .mp4, fallback mp4)
+/// 4) Reddit preview clip fallback
+Future<List<(String, VideoFormat?)>> videoSources(MediaItem it) async {
+  final out = <(String, VideoFormat?)>[];
+  final seen = <String>{};
+  void add(String? u, VideoFormat? fmt) {
+    if (u == null || u.isEmpty || !seen.add(u)) return;
+    out.add((u, fmt));
+  }
+
   final hls = it.hls ?? Embeds.redditHls(it.url);
-  if (hls != null) out.add((hls, true));
+  add(hls, VideoFormat.hls);
+
+  final dash = Embeds.redditDash(it.url) ?? (it.hls != null ? Embeds.redditDash(it.hls!) : null);
+  add(dash, VideoFormat.dash);
+
   try {
-    out.add((await Embeds.playable(it.url), false));
-  } catch (_) {}
-  if (it.preview != null && it.preview!.isNotEmpty) out.add((it.preview!, false));
+    add(await Embeds.playable(it.url), null);
+  } catch (_) {
+    add(Embeds.normalizeGifv(it.url), null);
+  }
+  if (it.preview != null && it.preview!.isNotEmpty) add(it.preview!, null);
   return out;
 }
+
+/// Safe aspect ratio so malformed/zero video metadata never causes a black screen or layout error.
+double safeAspectRatio(double raw) => (raw.isFinite && raw > 0.1 && raw < 10) ? raw : 16 / 9;
+
+/// Ensures at most one VideoPlayerController plays audio at a time across the app.
+VideoPlayerController? _activeController;
 
 class VideoPage extends StatefulWidget {
   final MediaItem item;
@@ -76,27 +98,57 @@ class VideoPage extends StatefulWidget {
   State<VideoPage> createState() => _VideoPageState();
 }
 
-class _VideoPageState extends State<VideoPage> {
+class _VideoPageState extends State<VideoPage> with WidgetsBindingObserver {
   VideoPlayerController? c;
   String? err;
   bool ui = true, full = false, dragging = false;
+  bool _pausedByLifecycle = false;
   double dragTo = 0;
   Timer? hide;
   String? flash; // "-10s" / "+10s"
   Timer? flashT;
+  int _openSeq = 0;
 
   @override
   void initState() {
     super.initState();
-    if (widget.active) _init(); // neighbours stay cold: at most the visible video holds a decoder
+    WidgetsBinding.instance.addObserver(this);
+    VideoPrefs.muted.addListener(_syncMute);
+    if (widget.active) _init();
   }
 
   bool _initing = false, _wasPlaying = false;
   DateTime _lastSave = DateTime(2000);
 
+  void _syncMute() {
+    final v = c;
+    if (v != null && v.value.isInitialized) {
+      v.setVolume(VideoPrefs.muted.value ? 0 : 1);
+      if (mounted) setState(() {});
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final v = c;
+    if (v == null || !v.value.isInitialized) return;
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive || state == AppLifecycleState.hidden) {
+      if (v.value.isPlaying) {
+        _pausedByLifecycle = true;
+        v.pause();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (_pausedByLifecycle && widget.active && mounted) {
+        _pausedByLifecycle = false;
+        _play();
+      }
+    }
+  }
+
   Future<void> _init() async {
     if (_initing || c != null) return;
     _initing = true;
+    err = null;
     try {
       await _open();
     } finally {
@@ -105,61 +157,88 @@ class _VideoPageState extends State<VideoPage> {
   }
 
   void _release() {
+    _openSeq++;
     final v = c;
     if (v == null) return;
+    if (identical(_activeController, v)) _activeController = null;
     if (v.value.isInitialized) VideoPrefs.savePos(widget.item.url, v.value.position, v.value.duration);
     v.removeListener(_tick);
+    v.pause();
     v.dispose();
     c = null;
     if (_wasPlaying) WakelockPlus.disable();
     _wasPlaying = false;
+    _pausedByLifecycle = false;
   }
 
   Future<void> _open() async {
+    final seq = ++_openSeq;
     final srcs = await videoSources(widget.item);
     Object? last;
-    for (final (u, hls) in srcs) {
-      final ctrl = VideoPlayerController.networkUrl(Uri.parse(u),
-          formatHint: hls ? VideoFormat.hls : null, httpHeaders: const {'User-Agent': Embeds.ua});
+    for (final (u, fmt) in srcs) {
+      if (!mounted || !widget.active || seq != _openSeq) return;
+      final ctrl = VideoPlayerController.networkUrl(
+        Uri.parse(u),
+        formatHint: fmt,
+        httpHeaders: const {'User-Agent': Embeds.ua},
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+      );
       try {
-        await ctrl.initialize();
+        await ctrl.initialize().timeout(const Duration(seconds: 18));
         await ctrl.setLooping(VideoPrefs.loop.value);
         await ctrl.setVolume(VideoPrefs.muted.value ? 0 : 1);
         await ctrl.setPlaybackSpeed(VideoPrefs.speed.value);
         final at = VideoPrefs.resumeAt(widget.item.url);
-        if (at > 0) await ctrl.seekTo(Duration(milliseconds: at));
-        if (!mounted || !widget.active) {
+        if (at > 0 && at < ctrl.value.duration.inMilliseconds) {
+          await ctrl.seekTo(Duration(milliseconds: at));
+        }
+        if (!mounted || !widget.active || seq != _openSeq) {
           await ctrl.dispose();
           return;
         }
         ctrl.addListener(_tick);
-        setState(() => c = ctrl);
+        setState(() {
+          c = ctrl;
+          err = null;
+        });
         if (widget.active) _play();
         return;
       } catch (e) {
         last = e;
-        ctrl.dispose();
+        await ctrl.dispose();
       }
     }
-    if (mounted) setState(() => err = last == null ? 'No playable source' : '$last');
+    if (mounted && seq == _openSeq) {
+      setState(() => err = last == null ? 'No playable source' : '$last');
+    }
   }
 
   void _tick() {
-    final v = c!.value;
+    final v = c?.value;
+    if (v == null) return;
     if (v.isPlaying != _wasPlaying) {
       _wasPlaying = v.isPlaying;
       v.isPlaying ? WakelockPlus.enable() : WakelockPlus.disable();
     }
     final now = DateTime.now();
     if (v.isInitialized && now.difference(_lastSave).inSeconds >= 5) {
-      _lastSave = now; // was a prefs write on every frame tick
+      _lastSave = now;
       VideoPrefs.savePos(widget.item.url, v.position, v.duration);
     }
     if (mounted && !dragging) setState(() {});
   }
 
   void _play() {
-    c?.play();
+    final v = c;
+    if (v == null) return;
+    if (_activeController != null && !identical(_activeController, v)) {
+      try {
+        _activeController!.pause();
+      } catch (_) {}
+    }
+    _activeController = v;
+    v.setVolume(VideoPrefs.muted.value ? 0 : 1);
+    v.play();
     _autoHide();
   }
 
@@ -190,11 +269,11 @@ class _VideoPageState extends State<VideoPage> {
   Future<void> _fullscreen() async {
     full = !full;
     if (full) {
-      final ar = c?.value.aspectRatio ?? 1.7;
+      final ar = safeAspectRatio(c?.value.aspectRatio ?? 1.7);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      await SystemChrome.setPreferredOrientations(ar >= 1
-          ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
-          : [DeviceOrientation.portraitUp]);
+      await SystemChrome.setPreferredOrientations(
+        ar >= 1 ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : [DeviceOrientation.portraitUp],
+      );
     } else {
       await _exitFull();
     }
@@ -209,6 +288,11 @@ class _VideoPageState extends State<VideoPage> {
   @override
   void didUpdateWidget(VideoPage old) {
     super.didUpdateWidget(old);
+    if (widget.item.url != old.item.url) {
+      _release();
+      if (widget.active) _init();
+      return;
+    }
     if (widget.active == old.active) return;
     if (widget.active) {
       if (c == null) {
@@ -221,13 +305,15 @@ class _VideoPageState extends State<VideoPage> {
         full = false;
         _exitFull();
       }
-      _release(); // free the decoder as soon as you swipe away
+      _release();
       if (mounted) setState(() {});
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    VideoPrefs.muted.removeListener(_syncMute);
     hide?.cancel();
     flashT?.cancel();
     _release();
@@ -248,10 +334,21 @@ class _VideoPageState extends State<VideoPage> {
   @override
   Widget build(BuildContext context) {
     if (err != null) {
-      return Center(child: Text("Can't play this one\n$err", style: const TextStyle(color: Colors.white70), textAlign: TextAlign.center));
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.error_outline, color: Colors.white54, size: 40),
+            const SizedBox(height: 10),
+            Text("Can't play this video\n$err", style: const TextStyle(color: Colors.white70), textAlign: TextAlign.center),
+            const SizedBox(height: 12),
+            FilledButton.tonal(onPressed: () { setState(() => err = null); _init(); }, child: const Text('Retry')),
+          ]),
+        ),
+      );
     }
     final v = c;
-    if (v == null) return const Center(child: CircularProgressIndicator());
+    if (v == null || !v.value.isInitialized) return const Center(child: CircularProgressIndicator());
     final val = v.value;
     final total = val.duration;
     final pos = dragging ? Duration(milliseconds: dragTo.round()) : val.position;
@@ -264,7 +361,7 @@ class _VideoPageState extends State<VideoPage> {
       child: Container(
         color: Colors.black,
         child: Stack(alignment: Alignment.center, children: [
-          Center(child: AspectRatio(aspectRatio: val.aspectRatio, child: VideoPlayer(v))),
+          Center(child: AspectRatio(aspectRatio: safeAspectRatio(val.aspectRatio), child: VideoPlayer(v))),
           if (val.isBuffering) const CircularProgressIndicator(color: Colors.white70),
           if (flash != null)
             Container(
@@ -282,7 +379,8 @@ class _VideoPageState extends State<VideoPage> {
                   color: Colors.black45,
                   shape: const CircleBorder(),
                   child: IconButton(
-                    iconSize: 56, tooltip: val.isPlaying ? 'Pause' : 'Play',
+                    iconSize: 56,
+                    tooltip: val.isPlaying ? 'Pause' : 'Play',
                     icon: Icon(val.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white),
                     onPressed: () {
                       if (val.isPlaying) {

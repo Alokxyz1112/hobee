@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'glass.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'archive.dart';
+import 'download.dart';
+import 'web_session.dart';
 import 'public_sources.dart';
 import 'auth.dart';
 import 'db.dart';
@@ -126,6 +128,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ));
           },
         ),
+                ListenableBuilder(
+          listenable: RedditWebSession.i,
+          builder: (_, _) {
+            final s = RedditWebSession.i;
+            final user = s.username;
+            return ListTile(
+              key: const Key('reddit-web-session-tile'),
+              leading: Icon(s.signedIn ? Icons.verified_user_outlined : Icons.login_outlined),
+              title: Text(s.signedIn ? (user != null ? 'Signed in as u/$user' : 'Signed in to Reddit') : 'Sign in to Reddit (optional)'),
+              subtitle: Text(s.signedIn
+                  ? 'Used for live posts without an API key. Falls back to guest & archives if unavailable.'
+                  : 'No API key needed. Signs in via Reddit\'s own page for live posts.'),
+              trailing: s.signedIn
+                  ? TextButton(
+                      onPressed: () async {
+                        await s.signOut();
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Signed out of Reddit')));
+                        }
+                      },
+                      child: const Text('Sign out'),
+                    )
+                  : FilledButton.tonal(
+                      onPressed: () async {
+                        final ok = await showRedditLogin(context);
+                        if (ok && context.mounted) {
+                          resetAllLiveGates();
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text(s.username != null ? 'Signed in as u/${s.username}' : 'Signed in to Reddit'),
+                          ));
+                        }
+                      },
+                      child: const Text('Sign in'),
+                    ),
+            );
+          },
+        ),
+        const Divider(),
+        ValueListenableBuilder(
+          valueListenable: DownloadConfig.treeLabel,
+          builder: (_, label, _) => ListTile(
+            key: const Key('download-location-tile'),
+            leading: const Icon(Icons.folder_outlined),
+            title: const Text('Download location'),
+            subtitle: Text(label.isEmpty ? 'Not chosen yet (asks on first download)' : label),
+            trailing: const Text('Change'),
+            onTap: () async {
+              final picked = await DownloadConfig.pickFolder();
+              if (picked != null && context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Downloads will save to ${picked.label}')));
+              }
+            },
+          ),
+        ),
+        ValueListenableBuilder(
+          valueListenable: DownloadConfig.askEveryTime,
+          builder: (_, ask, _) => SwitchListTile(
+            title: const Text('Ask download location every time'),
+            subtitle: const Text('Pick a folder each time you download files.'),
+            value: ask,
+            onChanged: (v) => DownloadConfig.setAskEveryTime(v),
+          ),
+        ),
+        const Divider(),
         const Padding(padding: EdgeInsets.fromLTRB(16, 12, 16, 0), child: Text('Deep profile archives (drag to reorder)', style: TextStyle(fontWeight: FontWeight.w600))),
         ValueListenableBuilder(
           valueListenable: ArchiveConfig.order,
@@ -147,7 +213,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     key: ValueKey(order[i]),
                     secondary: ReorderableDragStartListener(index: i, child: const Icon(Icons.drag_handle)),
                     title: Text(archiveLabels[order[i]]!),
-                    subtitle: Text(order[i] == ArchiveProvider.pullpush ? 'api.pullpush.io (needs a paid key now)' : 'arctic-shift.photon-reddit.com'),
+                    subtitle: Text(order[i] == ArchiveProvider.pullpush ? 'api.pullpush.io (slower, free tier works)' : ArchiveConfig.arcticShiftHost.value),
                     value: en.contains(order[i]),
                     onChanged: (v) {
                       final s = {...en};
@@ -161,11 +227,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         ValueListenableBuilder(
+          valueListenable: ArchiveConfig.arcticShiftHost,
+          builder: (_, host, _) => ListTile(
+            leading: const Icon(Icons.dns_outlined),
+            title: const Text('Arctic Shift host'),
+            subtitle: Text(host),
+            onTap: () async {
+              final c = TextEditingController(text: host);
+              final v = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+                title: const Text('Arctic Shift host'),
+                content: TextField(controller: c, decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'Hostname (blank for default)')),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                  FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
+                ],
+              ));
+              if (v != null) await ArchiveConfig.setArcticShiftHost(v);
+            },
+          ),
+        ),
+        ValueListenableBuilder(
           valueListenable: ArchiveConfig.pullpushKey,
           builder: (_, k, _) => ListTile(
             leading: const Icon(Icons.key_outlined),
             title: const Text('PullPush API key (optional)'),
-            subtitle: Text(k.isEmpty ? 'Not set. PullPush blocks free API traffic; add a paid key here.' : 'Set (sent only to api.pullpush.io)'),
+            subtitle: Text(k.isEmpty ? 'Optional. PullPush free tier works with a longer wait.' : 'Set (sent only to api.pullpush.io)'),
             onTap: () async {
               final c = TextEditingController(text: k);
               final v = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
@@ -304,8 +390,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: Text(off ? 'Using archives only. Tap to try live again.' : 'Archives fill in whatever it misses.'),
             onTap: off
                 ? () {
-                    LiveGate.reset();
-                    Redlib.clearCooldown();
+                    resetAllLiveGates();
                   }
                 : null,
           ),
@@ -367,7 +452,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const ListTile(
           leading: Icon(Icons.info_outline),
           title: Text('Hobee $appVersion'),
-          subtitle: Text('No ads, no analytics, no tracking. Downloads go to Pictures and Movies.'),
+          subtitle: Text('No ads, no analytics, no tracking. Downloads go to your chosen folder.'),
         ),
       ]),
     );
