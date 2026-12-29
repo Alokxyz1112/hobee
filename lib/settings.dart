@@ -144,6 +144,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ? TextButton(
                       onPressed: () async {
                         await s.signOut();
+                        resetAllLiveGates();
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Signed out of Reddit')));
                         }
@@ -153,17 +154,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : FilledButton.tonal(
                       onPressed: () async {
                         final ok = await showRedditLogin(context);
-                        if (ok && context.mounted) {
+                        if (ok) {
                           resetAllLiveGates();
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                            content: Text(s.username != null ? 'Signed in as u/${s.username}' : 'Signed in to Reddit'),
-                          ));
                         }
                       },
                       child: const Text('Sign in'),
                     ),
+              onLongPress: s.signedIn
+                  ? null
+                  : () async {
+                      final ok = await showImportSessionDialog(context);
+                      if (ok && context.mounted) {
+                        resetAllLiveGates();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Reddit session imported')),
+                        );
+                      }
+                    },
             );
           },
+        ),
+        ListenableBuilder(
+          listenable: RedditWebSession.i,
+          builder: (_, _) => RedditWebSession.i.signedIn
+              ? const SizedBox.shrink()
+              : ListTile(
+                  key: const Key('import-reddit-session-tile'),
+                  dense: true,
+                  leading: const Icon(Icons.key_outlined, size: 20),
+                  title: const Text('Import Reddit session'),
+                  subtitle: const Text('Backup option: paste a reddit_session or token_v2 cookie.'),
+                  onTap: () async {
+                    final ok = await showImportSessionDialog(context);
+                    if (ok && context.mounted) {
+                      resetAllLiveGates();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Reddit session imported')),
+                      );
+                    }
+                  },
+                ),
         ),
         const Divider(),
         ValueListenableBuilder(

@@ -14,7 +14,7 @@ import 'models.dart';
 import 'public_sources.dart';
 import 'web_session.dart';
 
-const appVersion = '1.7.1';
+const appVersion = '1.7.2';
 const _ua = 'android:com.alok.hobee:v$appVersion (gallery app)';
 
 /// Archive providers. Order + enabled state are user-configurable in Settings.
@@ -96,13 +96,22 @@ class ArchiveHealth {
   }
 }
 
-/// Resets every live and archive cooldown ("Try live again" / Settings).
+/// Bumped whenever the user signs in, signs out, or taps "Try live again" so
+/// Home, subreddit, search and profile screens reload immediately from live Reddit.
+final liveRefreshNonce = ValueNotifier<int>(0);
+
+/// Resets every live and archive cooldown ("Try live again" / Settings / sign-in).
 void resetAllLiveGates() {
   LiveGate.reset();
   Redlib.clearCooldown();
   RedditRss.clearCooldown();
   GuestReddit.reset();
   ArchiveHealth.reset();
+  // Hide any stale live-blocked banner immediately before reloading.
+  if (archiveStatus.value.any(isLiveBlockedStatus)) {
+    archiveStatus.value = archiveStatus.value.where((s) => !isLiveBlockedStatus(s)).toList();
+  }
+  liveRefreshNonce.value++;
 }
 
 class ArchiveConfig {

@@ -5,6 +5,8 @@ import 'list_footer.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'glass.dart';
 import 'api.dart';
+import 'auth.dart';
+import 'web_session.dart';
 import 'archive.dart';
 import 'archive_ui.dart';
 import 'db.dart';
@@ -73,6 +75,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
     _active = a;
   }
 
+  bool _lastSignedIn = RedditWebSession.i.signedIn || Auth.i.loggedIn;
+
+  void _onSessionChanged() {
+    final nowSignedIn = RedditWebSession.i.signedIn || Auth.i.loggedIn;
+    if (nowSignedIn == _lastSignedIn) return;
+    _lastSignedIn = nowSignedIn;
+    Api.clearFreshness();
+    _loaded = null;
+    if (_active && mounted) _refreshTop();
+  }
+
+  void _onLiveRefresh() {
+    Api.clearFreshness();
+    _loaded = null;
+    if (_active && mounted) _refreshTop();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -84,6 +103,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
     dateRange.addListener(_seek);
     Viewed.names.addListener(_viewedChanged);
     Viewed.hide.addListener(_viewedChanged);
+    RedditWebSession.i.addListener(_onSessionChanged);
+    Auth.i.addListener(_onSessionChanged);
+    liveRefreshNonce.addListener(_onLiveRefresh);
     sc.addListener(() {
       if (sc.position.pixels > sc.position.maxScrollExtent - 1200) _more();
     });
@@ -104,6 +126,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
     sc.dispose();
     Viewed.names.removeListener(_viewedChanged);
     Viewed.hide.removeListener(_viewedChanged);
+    RedditWebSession.i.removeListener(_onSessionChanged);
+    Auth.i.removeListener(_onSessionChanged);
+    liveRefreshNonce.removeListener(_onLiveRefresh);
     super.dispose();
   }
 
@@ -135,9 +160,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
   Future<void> _switch() async {
     if (!_active) return;
     final src = effectiveSource();
-    // Same source with pages already in memory (e.g. back from a profile or the viewer): keep them, no refetch.
+    // Same source with fresh pages already in memory: keep them; refresh if cache is stale.
     if (src == _loaded && _all.isNotEmpty) {
       _rebuild();
+      if (Api.isCacheStale(src)) _refreshTop();
       return;
     }
     _loaded = src;
@@ -236,12 +262,17 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   Future<void> _refreshTop() async {
+    final src = effectiveSource();
+    if (mounted) setState(() { loading = true; error = null; });
     try {
-      await Api.fetchMore(effectiveSource(), fromStart: true);
-      await _fromDb();
+      await Api.fetchMore(src, fromStart: true);
+      if (mounted) setState(() => error = null);
     } catch (e) {
-      if (mounted) setState(() => error = 'Refresh failed: ${'$e'.replaceFirst('Exception: ', '')}');
+      if (mounted) setState(() => error = 'Live refresh failed: ${'$e'.replaceFirst('Exception: ', '')}');
+    } finally {
+      if (mounted) setState(() => loading = false);
     }
+    if (mounted && src == effectiveSource()) await _fromDb();
   }
 
   /// Load the next page whenever the end of the list is close: on scroll, and also after a page lands or tiles get

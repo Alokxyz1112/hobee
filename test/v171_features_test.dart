@@ -1,11 +1,16 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
+import 'package:hobee/api.dart';
 import 'package:hobee/archive.dart';
+import 'package:hobee/db.dart';
+import 'package:hobee/main.dart';
 import 'package:hobee/archive_ui.dart';
 import 'package:hobee/download.dart';
 import 'package:hobee/embeds.dart';
@@ -32,6 +37,9 @@ String _fakeJwt(int expSeconds) {
 }
 
 void main() {
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+  setUpAll(() => databaseFactory.setDatabasesPath(Directory.systemTemp.createTempSync('hobee_v172_test').path));
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('GuestReddit (eddrit MIT port)', () {
@@ -191,6 +199,7 @@ void main() {
 
       final saved = await RedditWebSession.i.saveFromCookies(parsed);
       expect(saved, isTrue);
+      await RedditWebSession.i.fetchUsername();
       expect(refreshed, isTrue);
       expect(RedditWebSession.i.signedIn, isTrue);
       expect(RedditWebSession.i.username, 'alok_test');
@@ -400,5 +409,195 @@ void main() {
     ));
     expect(find.text('Sign in to Reddit for live posts'), findsOneWidget);
     expect(find.text('Try live again'), findsOneWidget);
+  });
+
+  test('browserUserAgent has clean mobile Chrome UA without WebView markers', () {
+    expect(browserUserAgent, contains('Chrome/'));
+    expect(browserUserAgent, isNot(contains('; wv')));
+    expect(browserUserAgent, isNot(contains('Version/4.0')));
+    expect(browserUserAgent, isNot(contains('Reddit')));
+  });
+
+  test('isLoggedInTokenV2 distinguishes guest loid JWT from logged-in user JWT', () {
+    String mkJwt(Map<String, dynamic> payload) {
+      final h = base64Url.encode(utf8.encode('{"alg":"HS256","typ":"JWT"}')).replaceAll('=', '');
+      final p = base64Url.encode(utf8.encode(jsonEncode(payload))).replaceAll('=', '');
+      return '$h.$p.sig';
+    }
+
+    final guestLoid = mkJwt({'sub': 'loid', 'loid': '000000000abc', 'exp': 1999999999});
+    final guestExplicit = mkJwt({'sub': 't2_xyz', 'logged_in': false, 'exp': 1999999999});
+    final guestSameAsLoid = mkJwt({'sub': '000000000abc', 'loid': '000000000abc', 'exp': 1999999999});
+    final loggedInSub = mkJwt({'sub': 't2_realuser', 'exp': 1999999999});
+    final loggedInFlag = mkJwt({'logged_in': true, 'exp': 1999999999});
+
+    expect(RedditWebSession.isLoggedInTokenV2(guestLoid), isFalse);
+    expect(RedditWebSession.isLoggedInTokenV2(guestExplicit), isFalse);
+    expect(RedditWebSession.isLoggedInTokenV2(guestSameAsLoid), isFalse);
+    expect(RedditWebSession.isLoggedInTokenV2('not-a-jwt'), isFalse);
+    expect(RedditWebSession.isLoggedInTokenV2(loggedInSub), isTrue);
+    expect(RedditWebSession.isLoggedInTokenV2(loggedInFlag), isTrue);
+  });
+
+  test('saveFromCookies accepts logged-in token_v2 without reddit_session and verifies lazily', () async {
+    final s = RedditWebSession.i;
+    final mem = _MemStore();
+    s.store = mem;
+    s.clearWebViewCookies = () async {};
+    // Simulate a network that blocks /api/v1/me completely.
+    s.clientFactory = () => MockClient((_) async => http.Response('blocked', 403));
+
+    final h = base64Url.encode(utf8.encode('{"alg":"HS256"}')).replaceAll('=', '');
+    final loggedInTok = '$h.${base64Url.encode(utf8.encode(jsonEncode({'sub': 't2_realuser', 'exp': 1999999999}))).replaceAll('=', '')}.sig';
+    final guestTok = '$h.${base64Url.encode(utf8.encode(jsonEncode({'sub': 'loid', 'exp': 1999999999}))).replaceAll('=', '')}.sig';
+
+    expect(await s.saveFromCookies({'token_v2': guestTok}), isFalse);
+    expect(s.signedIn, isFalse);
+
+    expect(await s.saveFromCookies({'token_v2': loggedInTok}), isTrue);
+    expect(s.signedIn, isTrue);
+    expect(s.tokenV2, equals(loggedInTok));
+
+    await s.signOut();
+    expect(s.signedIn, isFalse);
+  });
+
+  test('importSessionString accepts cookie header, raw token_v2, or raw reddit_session', () async {
+    final s = RedditWebSession.i;
+    s.store = _MemStore();
+    s.clearWebViewCookies = () async {};
+    s.clientFactory = () => MockClient((_) async => http.Response('blocked', 403));
+
+    final h = base64Url.encode(utf8.encode('{"alg":"HS256"}')).replaceAll('=', '');
+    final loggedInTok = '$h.${base64Url.encode(utf8.encode(jsonEncode({'sub': 't2_abc123', 'exp': 1999999999}))).replaceAll('=', '')}.sig';
+
+    expect(await s.importSessionString('short'), isFalse);
+    expect(await s.importSessionString('reddit_session=123456%2C2026-12-29%2Cabcdef'), isTrue);
+    expect(s.signedIn, isTrue);
+    await s.signOut();
+
+    expect(await s.importSessionString(loggedInTok), isTrue);
+    expect(s.signedIn, isTrue);
+    await s.signOut();
+  });
+
+  test('post-login resetAllLiveGates hides live-blocked status and bumps liveRefreshNonce', () {
+    final before = liveRefreshNonce.value;
+    archiveStatus.value = [const ProviderStatus(null, name: 'Reddit (live)', error: liveBlocked, detail: 'HTTP 403')];
+    expect(archiveStatus.value.any(isLiveBlockedStatus), isTrue);
+
+    resetAllLiveGates();
+    expect(archiveStatus.value.any(isLiveBlockedStatus), isFalse);
+    expect(liveRefreshNonce.value, greaterThan(before));
+  });
+
+  test('Home pathFor uses signed-in /best or /hot front page and tracks cache staleness', () async {
+    final s = RedditWebSession.i;
+    s.store = _MemStore();
+    s.clearWebViewCookies = () async {};
+    s.clientFactory = () => MockClient((_) async => http.Response('blocked', 403));
+
+    await s.signOut();
+    expect(Api.pathFor('home'), '/r/popular/hot');
+    expect(Api.pathFor('home|hot'), '/r/popular/hot');
+
+    await s.saveFromCookies({'reddit_session': 'sess_1234567890'});
+    expect(Api.pathFor('home'), '/best');
+    expect(Api.pathFor('home|hot'), '/hot');
+
+    // Freshness tracking: stale on cold start, fresh right after fetch, stale after 5 min.
+    var clock = DateTime(2026, 12, 29, 8, 0);
+    Api.now = () => clock;
+    Api.clearFreshness();
+    expect(Api.isCacheStale('home'), isTrue);
+    Api.markFetched('home');
+    expect(Api.isCacheStale('home'), isFalse);
+    clock = clock.add(const Duration(minutes: 6));
+    expect(Api.isCacheStale('home'), isTrue);
+
+    // Signed-in personal feed failure surfaces real HTTP status instead of masking with guest error.
+    expect(() => Api.get('/best'), throwsA(predicate((e) => e.toString().contains('403'))));
+
+    // Session survives cold start via init().
+    final persisted = s.store;
+    await s.init();
+    expect(s.signedIn, isTrue);
+    expect(persisted, isNotNull);
+
+    await s.signOut();
+    Api.now = DateTime.now;
+  });
+
+  test('Api.fetchMore(fromStart: true) replaces stale cached posts with fresh live posts', () async {
+    final s = RedditWebSession.i;
+    s.store = _MemStore();
+    s.clearWebViewCookies = () async {};
+    final h = base64Url.encode(utf8.encode('{"alg":"HS256"}')).replaceAll('=', '');
+    final freshTok = '$h.${base64Url.encode(utf8.encode(jsonEncode({'sub': 't2_me', 'exp': 1999999999}))).replaceAll('=', '')}.sig';
+    s.clientFactory = () => MockClient((req) async {
+      if (req.url.host == 'oauth.reddit.com' && req.url.path == '/best') {
+        return http.Response(jsonEncode({
+          'kind': 'Listing',
+          'data': {
+            'after': 't3_fresh1',
+            'children': [
+              {
+                'kind': 't3',
+                'data': {
+                  'id': 'fresh1',
+                  'title': 'Fresh Live Post',
+                  'subreddit': 'pics',
+                  'author': 'alice',
+                  'created_utc': 1798500000,
+                  'permalink': '/r/pics/comments/fresh1/fresh/',
+                },
+              }
+            ],
+          },
+        }), 200, headers: {'content-type': 'application/json'});
+      }
+      return http.Response('nope', 404);
+    });
+
+    await s.saveFromCookies({'reddit_session': 'sess_live_test', 'token_v2': freshTok});
+    // Seed a stale archive post into SQLite cache for 'home'.
+    final stale = Post.fromJson({
+      'id': 'stale_old',
+      'title': 'Stale Archive Post',
+      'subreddit': 'pics',
+      'author': 'old',
+      'created_utc': 1700000000,
+      'permalink': '/r/pics/comments/stale_old/old/',
+    })!;
+    await Db.savePosts('home', [stale]);
+    expect((await Db.load('home')).map((p) => p.id), contains('stale_old'));
+
+    final count = await Api.fetchMore('home', fromStart: true);
+    expect(count, 1);
+    final afterRefresh = await Db.load('home');
+    expect(afterRefresh.map((p) => p.id).toList(), equals(['fresh1']));
+
+    await s.signOut();
+  });
+
+  testWidgets('Home switches immediately from LoginPrompt to PostsView on RedditWebSession sign-in', (t) async {
+    final s = RedditWebSession.i;
+    s.store = _MemStore();
+    s.clearWebViewCookies = () async {};
+    s.clientFactory = () => MockClient((_) async => http.Response('blocked', 403));
+    await s.signOut();
+
+    await t.pumpWidget(const MaterialApp(home: Home()));
+    expect(find.byType(LoginPrompt), findsOneWidget);
+
+    await s.saveFromCookies({'reddit_session': 'sess_home_switch'});
+    await t.pump();
+    expect(find.byType(LoginPrompt), findsNothing);
+
+    await s.signOut();
+    await t.pump();
+    expect(find.byType(LoginPrompt), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump(const Duration(seconds: 150));
   });
 }

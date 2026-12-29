@@ -233,7 +233,11 @@ class DeepStatusPanel extends StatelessWidget {
         final liveOff = st.any(isLiveBlockedStatus);
         return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           if (bulk) const LinearProgressIndicator(),
-          if (liveOff) LiveBlockedNote(onTryAgain: onRetry, newest: newestOf(all)),
+          if (liveOff) LiveBlockedNote(
+            onTryAgain: onRetry,
+            newest: newestOf(all),
+            detail: st.where(isLiveBlockedStatus).map((s) => s.detail).whereType<String>().firstWhere((d) => d.isNotEmpty, orElse: () => ''),
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 4, 0),
             child: Row(children: [
@@ -311,7 +315,8 @@ class LiveBlockedNote extends StatelessWidget {
   final VoidCallback? onTryAgain;
   /// Newest post loaded, so you can see how fresh the archive is.
   final DateTime? newest;
-  const LiveBlockedNote({super.key, this.onTryAgain, this.newest});
+  final String? detail;
+  const LiveBlockedNote({super.key, this.onTryAgain, this.newest, this.detail});
 
   static const text = 'Reddit is not letting apps read live posts right now, so these come from public archives. '
       'The newest posts can be a few hours behind.';
@@ -330,7 +335,12 @@ class LiveBlockedNote extends StatelessWidget {
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Icon(Icons.inventory_2_outlined, size: 18, color: cs.onSurfaceVariant),
               const SizedBox(width: 10),
-              Expanded(child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.35, color: cs.onSurfaceVariant))),
+              Expanded(child: Text(
+                RedditWebSession.i.signedIn && detail != null && detail!.isNotEmpty
+                    ? 'Live Reddit failed (${detail!}). Showing archive posts for now.'
+                    : text,
+                style: TextStyle(fontSize: 12.5, height: 1.35, color: cs.onSurfaceVariant),
+              )),
             ]),
             if (newest != null)
               Padding(

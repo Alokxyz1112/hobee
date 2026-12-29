@@ -10,7 +10,7 @@ const _cookieChannel = MethodChannel('hobee/cookies');
 /// Mobile browser User-Agent matching Android Chrome so Reddit treats web-session
 /// requests identically to the user's own browser.
 const browserUserAgent =
-    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
 
 /// Minimal key-value secure storage abstraction (defaults to FlutterSecureStorage,
 /// swappable in unit tests).
@@ -61,7 +61,9 @@ class RedditWebSession extends ChangeNotifier {
   DateTime _tokenExpiry = DateTime.fromMillisecondsSinceEpoch(0);
   Future<void>? _refreshing;
 
-  bool get signedIn => _redditSession != null && _redditSession!.isNotEmpty;
+  bool get signedIn =>
+      (_redditSession != null && _redditSession!.isNotEmpty) ||
+      (_tokenV2 != null && isLoggedInTokenV2(_tokenV2));
   String? get username => _username;
   String? get tokenV2 => _tokenV2;
   String? get redditSession => _redditSession;
@@ -109,6 +111,35 @@ class RedditWebSession extends ChangeNotifier {
     return null;
   }
 
+  /// Pure: returns true if [jwt] is a logged-in Reddit token_v2 (not a guest/loid token).
+  static bool isLoggedInTokenV2(String? jwt) {
+    if (jwt == null || jwt.trim().isEmpty) return false;
+    final parts = jwt.trim().split('.');
+    if (parts.length < 2) return false;
+    try {
+      final payload = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+      if (payload is! Map) return false;
+      if (payload.containsKey('logged_in')) {
+        return payload['logged_in'] == true;
+      }
+      final loid = (payload['loid'] ?? '').toString().trim();
+      final sub = (payload['sub'] ?? '').toString().trim();
+      if (sub.isNotEmpty &&
+          sub != 'loid' &&
+          !sub.startsWith('loid') &&
+          sub != 't2_0' &&
+          !sub.startsWith('guest') &&
+          (loid.isEmpty || sub != loid)) {
+        return true;
+      }
+      for (final k in const ['user', 'username', 'user_id']) {
+        final v = (payload[k] ?? '').toString().trim();
+        if (v.isNotEmpty) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// Pure: extract a cookie value from a Set-Cookie header string.
   static String? extractSetCookie(String? setCookieHeader, String name) {
     if (setCookieHeader == null || setCookieHeader.isEmpty) return null;
@@ -125,28 +156,66 @@ class RedditWebSession extends ChangeNotifier {
   }
 
   /// Save cookies captured after the user signs into reddit.com in the WebView.
+  /// Accepts either a valid reddit_session cookie or a logged-in token_v2 JWT,
+  /// saves immediately without blocking on network checks, and verifies lazily.
   Future<bool> saveFromCookies(Map<String, String> cookies) async {
-    final sess = cookies['reddit_session']?.trim();
-    if (sess == null || sess.isEmpty) return false;
-    final tok = cookies['token_v2']?.trim();
-    _redditSession = sess;
-    await store.write(_kSession, sess);
-    if (tok != null && tok.isNotEmpty) {
-      _tokenV2 = tok;
-      _tokenExpiry = jwtExpiry(tok) ?? now().add(const Duration(hours: 12));
-      await store.write(_kToken, tok);
+    final rawSess = cookies['reddit_session']?.trim() ?? '';
+    final hasSess = rawSess.isNotEmpty && rawSess != 'deleted' && rawSess != '""';
+    final rawTok = cookies['token_v2']?.trim() ?? '';
+    final hasLoggedInTok = isLoggedInTokenV2(rawTok);
+    final hasAnyTok = rawTok.isNotEmpty;
+
+    if (!hasSess && !hasLoggedInTok) return false;
+
+    if (hasSess) {
+      _redditSession = rawSess;
+      await store.write(_kSession, rawSess);
+    } else {
+      _redditSession = null;
+      await store.delete(_kSession);
+    }
+
+    if (hasLoggedInTok || (hasSess && hasAnyTok)) {
+      _tokenV2 = rawTok;
+      _tokenExpiry = jwtExpiry(rawTok) ?? now().add(const Duration(hours: 12));
+      await store.write(_kToken, rawTok);
     } else {
       _tokenV2 = null;
       _tokenExpiry = DateTime.fromMillisecondsSinceEpoch(0);
-      try {
-        await refreshToken();
-      } catch (_) {}
+      await store.delete(_kToken);
     }
-    try {
-      await fetchUsername();
-    } catch (_) {}
+
     notifyListeners();
+
+    // Verify lazily in the background so a slow or blocked network never rejects a valid login.
+    unawaited(() async {
+      if (_tokenV2 == null && _redditSession != null) {
+        try {
+          await refreshToken();
+        } catch (_) {}
+      }
+      try {
+        await fetchUsername();
+      } catch (_) {}
+    }());
+
     return true;
+  }
+
+  /// Last-resort manual session import from a Cookie header or raw reddit_session / token_v2 string.
+  Future<bool> importSessionString(String raw) async {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.contains('=')) {
+      return saveFromCookies(parseCookieHeader(trimmed));
+    }
+    if (isLoggedInTokenV2(trimmed)) {
+      return saveFromCookies({'token_v2': trimmed});
+    }
+    if (trimmed.length >= 16 && !trimmed.contains(RegExp(r'\s'))) {
+      return saveFromCookies({'reddit_session': trimmed});
+    }
+    return false;
   }
 
   bool get _tokenFresh =>
@@ -391,14 +460,125 @@ class WebSessionException implements Exception {
 }
 
 /// Opens Reddit's own login page inside a themed, native-feeling in-app WebView
-/// (progress bar, back and close, no browser chrome). Returns true on sign-in.
-Future<bool> showRedditLogin(BuildContext context) async {
+/// (progress bar, back, Classic login toggle, and close). Returns true on sign-in.
+Future<bool> showRedditLogin(BuildContext context, {bool classic = false}) async {
+  String? errorMessage;
   try {
-    final raw = await _cookieChannel.invokeMethod<String>('openRedditLogin', {'userAgent': browserUserAgent});
-    if (raw == null || raw.isEmpty) return false;
-    final cookies = RedditWebSession.parseCookieHeader(raw);
-    return await RedditWebSession.i.saveFromCookies(cookies);
-  } catch (_) {
-    return false;
+    final res = await _cookieChannel.invokeMethod<Object?>('openRedditLogin', {
+      'userAgent': browserUserAgent,
+      'initialUrl': classic ? 'https://old.reddit.com/login' : 'https://www.reddit.com/login/',
+    });
+    if (res == null) return false;
+
+    String? rawCookies;
+    if (res is Map) {
+      final status = (res['status'] ?? '').toString();
+      if (status == 'cancelled') return false;
+      if (status == 'error') {
+        errorMessage = (res['message'] ?? 'Sign-in could not be completed.').toString();
+      } else {
+        rawCookies = res['cookies']?.toString();
+      }
+    } else if (res is String) {
+      rawCookies = res;
+    }
+
+    if (rawCookies != null && rawCookies.isNotEmpty) {
+      final cookies = RedditWebSession.parseCookieHeader(rawCookies);
+      final saved = await RedditWebSession.i.saveFromCookies(cookies);
+      if (saved) {
+        // Brief non-blocking wait so the snackbar can greet u/<name> when /api/v1/me is fast.
+        if (RedditWebSession.i.username == null) {
+          try {
+            await RedditWebSession.i.fetchUsername().timeout(const Duration(milliseconds: 1500));
+          } catch (_) {}
+        }
+        if (context.mounted) {
+          final u = RedditWebSession.i.username;
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(u != null && u.isNotEmpty ? 'Signed in as u/$u' : 'Signed in to Reddit'),
+          ));
+        }
+        return true;
+      }
+      errorMessage = 'Reddit did not return a signed-in session cookie. Try Classic login or Import session.';
+    }
+  } catch (e) {
+    errorMessage = 'Sign-in failed: $e';
   }
+
+  if (errorMessage != null && context.mounted) {
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Sign-in did not complete'),
+        content: Text(errorMessage!),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('Close')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'import'), child: const Text('Import session')),
+          if (!classic)
+            FilledButton(onPressed: () => Navigator.pop(ctx, 'classic'), child: const Text('Classic login')),
+        ],
+      ),
+    );
+    if (!context.mounted) return false;
+    if (action == 'classic') return showRedditLogin(context, classic: true);
+    if (action == 'import') return showImportSessionDialog(context);
+  }
+  return false;
+}
+
+/// Last-resort dialog to paste a Reddit session cookie (reddit_session or token_v2).
+Future<bool> showImportSessionDialog(BuildContext context) async {
+  final ctrl = TextEditingController();
+  String? err;
+  final saved = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) => AlertDialog(
+        title: const Text('Import Reddit session'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'If Reddit blocks the in-app login on your network, paste a reddit_session or token_v2 cookie from your browser.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                maxLines: 3,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  labelText: 'Session cookie',
+                  hintText: 'reddit_session=... or token_v2=...',
+                  errorText: err,
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () async {
+              final ok = await RedditWebSession.i.importSessionString(ctrl.text);
+              if (ok) {
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              } else {
+                setState(() => err = 'Could not read a signed-in reddit_session or token_v2 cookie.');
+              }
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    ),
+  );
+  ctrl.dispose();
+  return saved == true;
 }

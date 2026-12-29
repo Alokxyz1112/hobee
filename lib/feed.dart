@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'list_footer.dart';
 import 'glass.dart';
 import 'api.dart';
+import 'auth.dart';
+import 'web_session.dart';
 import 'archive.dart';
 import 'archive_ui.dart';
 import 'db.dart';
@@ -68,6 +70,23 @@ class _FeedScreenState extends State<FeedScreen> {
     _active = a;
   }
 
+  bool _lastSignedIn = RedditWebSession.i.signedIn || Auth.i.loggedIn;
+
+  void _onSessionChanged() {
+    final nowSignedIn = RedditWebSession.i.signedIn || Auth.i.loggedIn;
+    if (nowSignedIn == _lastSignedIn) return;
+    _lastSignedIn = nowSignedIn;
+    Api.clearFreshness();
+    _loaded = null;
+    if (_active && mounted) _refresh();
+  }
+
+  void _onLiveRefresh() {
+    Api.clearFreshness();
+    _loaded = null;
+    if (_active && mounted) _refresh();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -76,6 +95,9 @@ class _FeedScreenState extends State<FeedScreen> {
     viewFilters.addListener(_applySoon);
     Dedupe.version.addListener(_applySoon);
     postLayout.addListener(_apply);
+    RedditWebSession.i.addListener(_onSessionChanged);
+    Auth.i.addListener(_onSessionChanged);
+    liveRefreshNonce.addListener(_onLiveRefresh);
     sc.addListener(() {
       if (sc.position.pixels > sc.position.maxScrollExtent - 800) _more();
     });
@@ -90,6 +112,9 @@ class _FeedScreenState extends State<FeedScreen> {
     _applyT?.cancel();
     Dedupe.version.removeListener(_applySoon);
     postLayout.removeListener(_apply);
+    RedditWebSession.i.removeListener(_onSessionChanged);
+    Auth.i.removeListener(_onSessionChanged);
+    liveRefreshNonce.removeListener(_onLiveRefresh);
     super.dispose();
   }
 
@@ -102,7 +127,11 @@ class _FeedScreenState extends State<FeedScreen> {
     final (_, d) = await Db.cursor(src);
     if (src != effectiveSource()) return;
     if (mounted) setState(() { _all = p; posts = _filter(p); done = d; error = null; });
-    if (p.isEmpty) _more();
+    if (p.isEmpty) {
+      _more();
+    } else if (Api.isCacheStale(src)) {
+      _refresh();
+    }
   }
 
   int _bg = 0;
@@ -135,13 +164,23 @@ class _FeedScreenState extends State<FeedScreen> {
   }
 
   Future<void> _refresh() async {
+    final src = effectiveSource();
+    if (mounted) setState(() { loading = true; error = null; });
     try {
-      await Api.fetchMore(effectiveSource(), fromStart: true);
+      await Api.fetchMore(src, fromStart: true);
       if (mounted) setState(() => error = null);
     } catch (e) {
-      if (mounted) setState(() => error = 'Refresh failed: ${'$e'.replaceFirst('Exception: ', '')}');
+      if (mounted) setState(() => error = 'Live refresh failed: ${'$e'.replaceFirst('Exception: ', '')}');
+    } finally {
+      if (mounted) setState(() => loading = false);
     }
-    await _load();
+    if (!mounted || src != effectiveSource()) return;
+    final p = await Db.load(src);
+    await Dedupe.warm(p);
+    final (_, d) = await Db.cursor(src);
+    if (mounted && src == effectiveSource()) {
+      setState(() { _all = p; posts = _filter(p); done = d; });
+    }
   }
 
   void _apply() {

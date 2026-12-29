@@ -28,7 +28,18 @@ import android.widget.TextView
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.JavascriptInterface
 import android.webkit.WebViewClient
+import org.json.JSONObject
+import android.widget.Button
+import android.widget.FrameLayout
+import android.net.http.SslError
+import android.webkit.WebResourceResponse
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceError
+import android.webkit.SslErrorHandler
+import android.util.Base64
+import android.os.Message
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -151,7 +162,8 @@ class MainActivity : FlutterActivity() {
                 }
                 "openRedditLogin" -> {
                     val ua = call.argument<String>("userAgent") ?: ""
-                    openRedditLoginDialog(ua, result)
+                    val initialUrl = call.argument<String>("initialUrl") ?: "https://www.reddit.com/login/"
+                    openRedditLoginDialog(ua, initialUrl, result)
                 }
                 "solveBotCheck" -> {
                     val origin = call.argument<String>("origin") ?: ""
@@ -261,15 +273,105 @@ class MainActivity : FlutterActivity() {
     }
 
 
+    /** Sanitize User-Agent so Android WebView markers ("; wv", "Version/4.0") are never sent to Reddit/Google. */
+    private fun sanitizeMobileChromeUa(rawUa: String): String {
+        val fallback = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+        val trimmed = rawUa.trim()
+        if (trimmed.isEmpty()) return fallback
+        val cleaned = trimmed
+            .replace(Regex(";\\s*wv\\b"), "")
+            .replace(Regex("\\bVersion/\\d+(?:\\.\\d+)*\\s*"), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        return if (cleaned.contains("Chrome/") && !cleaned.contains("Reddit")) cleaned else fallback
+    }
+
+    /** Decode token_v2 JWT payload and verify it belongs to a signed-in user (not a guest/loid token). */
+    private fun isLoggedInTokenV2(jwt: String?): Boolean {
+        if (jwt.isNullOrBlank()) return false
+        val parts = jwt.trim().split('.')
+        if (parts.size < 2) return false
+        return try {
+            val decoded = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val obj = JSONObject(String(decoded, Charsets.UTF_8))
+            if (obj.has("logged_in")) {
+                return obj.optBoolean("logged_in", false)
+            }
+            val loid = obj.optString("loid", "")
+            val sub = obj.optString("sub", "").trim()
+            if (sub.isNotEmpty() &&
+                sub != "loid" &&
+                !sub.startsWith("loid") &&
+                sub != "t2_0" &&
+                !sub.startsWith("guest") &&
+                (loid.isEmpty() || sub != loid)
+            ) {
+                return true
+            }
+            val user = obj.optString("user", "").trim()
+            val username = obj.optString("username", "").trim()
+            val userId = obj.optString("user_id", "").trim()
+            user.isNotEmpty() || username.isNotEmpty() || userId.isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun parseCookieString(raw: String?): LinkedHashMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        if (raw.isNullOrBlank()) return out
+        for (part in raw.split(';')) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val k = part.substring(0, eq).trim()
+            val v = part.substring(eq + 1).trim()
+            if (k.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
+
+    private fun collectRedditCookies(cm: CookieManager): LinkedHashMap<String, String> {
+        cm.flush()
+        val merged = LinkedHashMap<String, String>()
+        val urls = listOf(
+            "https://oauth.reddit.com",
+            "https://old.reddit.com",
+            "https://reddit.com",
+            "https://www.reddit.com",
+        )
+        for (u in urls) {
+            for ((k, v) in parseCookieString(cm.getCookie(u))) {
+                if (v.isNotEmpty() || !merged.containsKey(k)) {
+                    merged[k] = v
+                }
+            }
+        }
+        return merged
+    }
+
+    private fun hasLoggedInRedditSession(cookies: Map<String, String>): Boolean {
+        val sess = cookies["reddit_session"]?.trim() ?: ""
+        if (sess.isNotEmpty() && sess != "deleted" && sess != "\"\"") {
+            return true
+        }
+        return isLoggedInTokenV2(cookies["token_v2"])
+    }
+
     /** Native themed full-screen in-app WebView dialog for optional Reddit sign-in (no browser chrome). */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun openRedditLoginDialog(ua: String, result: MethodChannel.Result) {
+    private fun openRedditLoginDialog(ua: String, initialUrl: String, result: MethodChannel.Result) {
         runOnUiThread {
+            val handler = Handler(Looper.getMainLooper())
             val done = AtomicBoolean(false)
+            val capturing = AtomicBoolean(false)
+            val cleanUa = sanitizeMobileChromeUa(ua)
+            val navHeaders = mapOf("X-Requested-With" to "")
             val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
             val bgColor = if (night) Color.parseColor("#141416") else Color.WHITE
             val fgColor = if (night) Color.WHITE else Color.parseColor("#141416")
+            val errBg = if (night) Color.parseColor("#3B1B1B") else Color.parseColor("#FDECEC")
+            val errFg = if (night) Color.parseColor("#FFB4AB") else Color.parseColor("#8C1D18")
             val dp = resources.displayMetrics.density
             fun px(v: Int) = (v * dp).toInt()
 
@@ -284,14 +386,58 @@ class MainActivity : FlutterActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(bgColor)
-                setPadding(px(8), px(8), px(8), px(8))
+                setPadding(px(6), px(6), px(8), px(6))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(52))
             }
 
-            lateinit var wv: WebView
+            val errorBanner = TextView(this).apply {
+                visibility = View.GONE
+                setBackgroundColor(errBg)
+                setTextColor(errFg)
+                textSize = 13f
+                setPadding(px(14), px(10), px(14), px(10))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
 
-            fun finish(cookie: String?) {
+            val webContainer = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+
+            val popups = ArrayList<WebView>()
+            lateinit var wv: WebView
+            lateinit var pollRunnable: Runnable
+
+            fun showError(msg: String) {
+                if (done.get()) return
+                errorBanner.text = msg
+                errorBanner.visibility = View.VISIBLE
+            }
+
+            fun hideError() {
+                errorBanner.visibility = View.GONE
+            }
+
+            var submitHintRunnable: Runnable? = null
+            fun cancelSubmitHint() {
+                submitHintRunnable?.let { handler.removeCallbacks(it) }
+                submitHintRunnable = null
+            }
+
+            fun finish(payload: Map<String, String>) {
                 if (!done.compareAndSet(false, true)) return
+                handler.removeCallbacksAndMessages(null)
+                for (p in popups) {
+                    try {
+                        webContainer.removeView(p)
+                        p.stopLoading()
+                        p.loadUrl("about:blank")
+                        p.destroy()
+                    } catch (_: Exception) {}
+                }
+                popups.clear()
                 try {
                     wv.stopLoading()
                     wv.loadUrl("about:blank")
@@ -300,22 +446,82 @@ class MainActivity : FlutterActivity() {
                 try {
                     if (dialog.isShowing) dialog.dismiss()
                 } catch (_: Exception) {}
-                result.success(cookie)
+                result.success(payload)
             }
+
+            fun checkAndCaptureSession() {
+                if (done.get() || capturing.get()) return
+                val cookies = collectRedditCookies(cm)
+                if (!hasLoggedInRedditSession(cookies)) return
+                if (!capturing.compareAndSet(false, true)) return
+                // Brief 350ms settle so back-to-back reddit_session + token_v2 writes both flush.
+                handler.postDelayed({
+                    if (done.get()) return@postDelayed
+                    val finalCookies = collectRedditCookies(cm)
+                    if (hasLoggedInRedditSession(finalCookies)) {
+                        val header = finalCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                        finish(mapOf("status" to "ok", "cookies" to header))
+                    } else {
+                        capturing.set(false)
+                    }
+                }, 350)
+            }
+
+            @SuppressLint("SetJavaScriptEnabled")
+            fun configureWebView(target: WebView) {
+                target.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    javaScriptCanOpenWindowsAutomatically = true
+                    setSupportMultipleWindows(true)
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    loadWithOverviewMode = true
+                    useWideViewPort = true
+                    mediaPlaybackRequiresUserGesture = false
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    userAgentString = cleanUa
+                }
+                cm.setAcceptThirdPartyCookies(target, true)
+            }
+
+            var usingClassic = initialUrl.contains("old.reddit.com")
 
             val closeBtn = ImageButton(this).apply {
                 setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
                 setColorFilter(fgColor)
                 setBackgroundColor(Color.TRANSPARENT)
                 contentDescription = "Close"
-                setOnClickListener { finish(null) }
+                setOnClickListener { finish(mapOf("status" to "cancelled")) }
             }
             val titleView = TextView(this).apply {
                 text = "Sign in to Reddit"
-                textSize = 18f
+                textSize = 17f
                 setTextColor(fgColor)
-                setPadding(px(12), 0, px(12), 0)
+                setPadding(px(8), 0, px(8), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val modeBtn = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                text = if (usingClassic) "Standard" else "Classic login"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(fgColor)
+                setPadding(px(10), 0, px(10), 0)
+                setOnClickListener {
+                    usingClassic = !usingClassic
+                    text = if (usingClassic) "Standard" else "Classic login"
+                    hideError()
+                    for (p in popups.toList()) {
+                        try {
+                            webContainer.removeView(p)
+                            p.stopLoading()
+                            p.destroy()
+                        } catch (_: Exception) {}
+                        popups.remove(p)
+                    }
+                    val nextUrl = if (usingClassic) "https://old.reddit.com/login" else "https://www.reddit.com/login/"
+                    wv.loadUrl(nextUrl, navHeaders)
+                }
             }
             val backBtn = ImageButton(this).apply {
                 setImageResource(android.R.drawable.ic_menu_revert)
@@ -323,10 +529,25 @@ class MainActivity : FlutterActivity() {
                 setBackgroundColor(Color.TRANSPARENT)
                 contentDescription = "Back"
                 visibility = View.GONE
-                setOnClickListener { if (wv.canGoBack()) wv.goBack() }
+                setOnClickListener {
+                    if (popups.isNotEmpty()) {
+                        val top = popups.last()
+                        if (top.canGoBack()) {
+                            top.goBack()
+                        } else {
+                            webContainer.removeView(top)
+                            top.destroy()
+                            popups.removeAt(popups.size - 1)
+                            visibility = if (popups.isNotEmpty() || wv.canGoBack()) View.VISIBLE else View.GONE
+                        }
+                    } else if (wv.canGoBack()) {
+                        wv.goBack()
+                    }
+                }
             }
             topBar.addView(closeBtn)
             topBar.addView(titleView)
+            topBar.addView(modeBtn)
             topBar.addView(backBtn)
 
             val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -334,47 +555,161 @@ class MainActivity : FlutterActivity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(3))
             }
 
-            wv = WebView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    if (ua.isNotEmpty()) userAgentString = ua
+            fun makeWebViewClient(isPopup: Boolean): WebViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val u = request?.url?.toString() ?: return false
+                    if (u.startsWith("http://") || u.startsWith("https://")) {
+                        return false
+                    }
+                    // Block non-http app-intent redirects (e.g. reddit:// or intent://) from hijacking login,
+                    // and immediately check cookies in case Reddit already completed sign-in.
+                    checkAndCaptureSession()
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    if (!isPopup) hideError()
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    backBtn.visibility = if (popups.isNotEmpty() || wv.canGoBack()) View.VISIBLE else View.GONE
+                    checkAndCaptureSession()
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    backBtn.visibility = if (popups.isNotEmpty() || wv.canGoBack()) View.VISIBLE else View.GONE
+                    checkAndCaptureSession()
+                    if (!isPopup && url != null && url.contains("www.reddit.com/login")) {
+                        view?.evaluateJavascript(
+                            "(function(){if(window.__hbHook)return;window.__hbHook=1;" +
+                            "var notify=function(){try{HobeeLoginBridge.onLoginSubmitted();}catch(e){}};" +
+                            "document.addEventListener('submit',notify,true);" +
+                            "document.addEventListener('click',function(e){" +
+                            "var b=e.target&&e.target.closest&&e.target.closest('button,[role=button]');" +
+                            "if(b&&/log\\s*in|sign\\s*in|continue/i.test(b.innerText||''))notify();" +
+                            "},true);})();",
+                            null
+                        )
+                    }
+                }
+
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    if (request?.isForMainFrame == true && !isPopup) {
+                        val desc = error?.description?.toString() ?: "network error"
+                        showError("Could not load Reddit login ($desc). Try Classic login above.")
+                    }
+                }
+
+                override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                    if (request?.isForMainFrame == true && !isPopup && (errorResponse?.statusCode ?: 200) >= 400) {
+                        val code = errorResponse?.statusCode ?: 0
+                        showError("Reddit returned HTTP $code. Try Classic login above.")
+                    }
+                }
+
+                override fun onReceivedSslError(view: WebView?, sslHandler: SslErrorHandler?, error: SslError?) {
+                    sslHandler?.cancel()
+                    if (!isPopup) {
+                        showError("Secure connection error. Check your device clock or network.")
+                    }
                 }
             }
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(wv, true)
 
-            wv.webChromeClient = object : WebChromeClient() {
+            fun makeChromeClient(owner: WebView, isPopup: Boolean): WebChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     progress.progress = newProgress
                     progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
                 }
-            }
-            wv.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    backBtn.visibility = if (wv.canGoBack()) View.VISIBLE else View.GONE
-                    val u = url ?: return
-                    val host = Uri.parse(u).host ?: ""
-                    val path = Uri.parse(u).path ?: ""
-                    if (!host.endsWith("reddit.com")) return
-                    cm.flush()
-                    val cookies = cm.getCookie("https://www.reddit.com") ?: ""
-                    if (cookies.contains("reddit_session=") && (!path.startsWith("/login") || cookies.contains("token_v2="))) {
-                        finish(cookies)
+
+                override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val popup = WebView(this@MainActivity).apply {
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                        )
                     }
+                    configureWebView(popup)
+                    popup.webViewClient = makeWebViewClient(isPopup = true)
+                    popup.webChromeClient = makeChromeClient(popup, isPopup = true)
+                    popups.add(popup)
+                    webContainer.addView(popup)
+                    backBtn.visibility = View.VISIBLE
+                    transport.webView = popup
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
+                override fun onCloseWindow(window: WebView?) {
+                    if (isPopup) {
+                        popups.remove(owner)
+                        webContainer.removeView(owner)
+                        try {
+                            owner.stopLoading()
+                            owner.destroy()
+                        } catch (_: Exception) {}
+                        backBtn.visibility = if (popups.isNotEmpty() || wv.canGoBack()) View.VISIBLE else View.GONE
+                        checkAndCaptureSession()
+                    }
+                }
+            }
+
+            wv = WebView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+            }
+            configureWebView(wv)
+            wv.addJavascriptInterface(object {
+                @JavascriptInterface
+                fun onLoginSubmitted() {
+                    handler.post {
+                        if (done.get() || usingClassic) return@post
+                        cancelSubmitHint()
+                        val r = Runnable {
+                            if (!done.get() && !usingClassic) {
+                                checkAndCaptureSession()
+                                if (!done.get() && !capturing.get()) {
+                                    showError("Login didn't redirect yet. Tap here or Classic login above to sign in via old.reddit.com.")
+                                    errorBanner.setOnClickListener { modeBtn.performClick() }
+                                }
+                            }
+                        }
+                        submitHintRunnable = r
+                        handler.postDelayed(r, 10_000)
+                    }
+                }
+            }, "HobeeLoginBridge")
+            wv.webChromeClient = makeChromeClient(wv, isPopup = false)
+            wv.webViewClient = makeWebViewClient(isPopup = false)
+            webContainer.addView(wv)
+
+            pollRunnable = object : Runnable {
+                override fun run() {
+                    if (done.get()) return
+                    checkAndCaptureSession()
+                    handler.postDelayed(this, 700)
                 }
             }
 
             root.addView(topBar)
             root.addView(progress)
-            root.addView(wv)
+            root.addView(errorBanner)
+            root.addView(webContainer)
             dialog.setContentView(root)
-            dialog.setOnCancelListener { finish(null) }
+            dialog.setOnCancelListener { finish(mapOf("status" to "cancelled")) }
             dialog.show()
-            wv.loadUrl("https://www.reddit.com/login")
+
+            // Clear stale Reddit/reCAPTCHA cookies before starting a fresh login so old guest
+            // tokens or expired CSRF cookies cannot break sign-in.
+            cm.removeAllCookies {
+                cm.flush()
+                if (!done.get()) {
+                    wv.loadUrl(initialUrl, navHeaders)
+                    handler.postDelayed(pollRunnable, 1200)
+                }
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'archive.dart';
 import 'auth.dart';
@@ -11,6 +12,37 @@ import 'sub_search.dart';
 import 'web_session.dart';
 
 class Api {
+  /// Tracks when each source was last refreshed from live Reddit during this run.
+  static final Map<String, DateTime> lastFetched = {};
+
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
+
+  /// True if [source] has not been refreshed in this session or is older than [maxAge].
+  static bool isCacheStale(String source, {Duration maxAge = const Duration(minutes: 5)}) {
+    final t = lastFetched[source];
+    if (t == null) return true;
+    return now().difference(t) >= maxAge;
+  }
+
+  static void markFetched(String source) {
+    lastFetched[source] = now();
+  }
+
+  static void clearFreshness([String? source]) {
+    if (source == null) {
+      lastFetched.clear();
+    } else {
+      lastFetched.remove(source);
+    }
+  }
+
+  static bool _isPersonalPath(String path) {
+    const personal = {'/best', '/hot', '/new', '/top', '/rising'};
+    if (personal.contains(path)) return true;
+    return path.contains('/saved') || path.contains('/upvoted');
+  }
+
   /// Fetches Reddit JSON preferring:
   /// 1) Signed-in web session (RedditWebSession, no API key)
   /// 2) Legacy OAuth (Auth, if configured)
@@ -24,6 +56,9 @@ class Api {
         return await RedditWebSession.i.getJson(path, query: q, includeOver18: includeOver18);
       } catch (e) {
         lastErr = e;
+        // For signed-in personal feeds (/best, /hot, /saved, etc.), surface the real
+        // error (e.g. HTTP 403 / blocked) instead of letting guest OAuth mask it.
+        if (_isPersonalPath(path) && !Auth.i.loggedIn) rethrow;
       }
     }
 
@@ -52,16 +87,18 @@ class Api {
       final guestPath = path.endsWith('.json') || path.startsWith('/api/') ? path : '$path.json';
       return await GuestReddit.getJson(guestPath, query: q, includeOver18: includeOver18);
     } catch (e) {
-      lastErr = e;
+      lastErr ??= e;
+      if (!RedditWebSession.i.signedIn) lastErr = e;
     }
 
     throw lastErr;
   }
 
-  /// source examples: "submitted", "saved", "upvoted", "r/pics"
+  /// source examples: "home", "home|hot", "submitted", "saved", "upvoted", "r/pics"
   static String pathFor(String source) {
     final parts = source.split('|');
-    final sort = (parts.length > 1 ? parts[1] : 'new').split(':')[0];
+    final defaultSort = source.startsWith('home') ? 'best' : 'new';
+    final sort = (parts.length > 1 ? parts[1] : defaultSort).split(':')[0];
     if (source.startsWith('home')) {
       if (RedditWebSession.i.signedIn || Auth.i.loggedIn) return '/$sort';
       return '/r/popular/${sort == 'best' ? 'hot' : sort}';
@@ -100,20 +137,26 @@ class Api {
           .map((c) => Post.fromJson(Map<String, dynamic>.from(c['data'])))
           .whereType<Post>()
           .toList();
+      if (fromStart && posts.isNotEmpty) {
+        // Replace stale cached/archive rows so old posts don't linger when live works.
+        await Db.clearSource(source);
+      }
       await Db.savePosts(source, posts);
-      if (!fromStart) await Db.setCursor(source, j['data']['after']);
-      if (fromStart && after == null && !done) await Db.setCursor(source, j['data']['after']);
+      if (fromStart || !done) await Db.setCursor(source, j['data']['after']);
+      markFetched(source);
       return posts.length;
     } catch (_) {
-      // Fallback for r/SUB or u/USER feeds to Redlib / RSS when direct JSON is refused.
-      if (source.startsWith('r/')) {
+      // Fallback for r/SUB feeds to Redlib / RSS when direct JSON is refused (logged-out only).
+      if (!RedditWebSession.i.signedIn && source.startsWith('r/')) {
         final parts = source.split('|');
         final sub = parts[0].substring(2);
         final sort = (parts.length > 1 ? parts[1] : 'hot').split(':')[0];
         final pg = await Redlib.subPage(sub, fromStart ? null : after, browserUserAgent, sort: sort == 'best' ? 'hot' : sort);
         final posts = pg.rows.map((d) => Post.fromJson(d)).whereType<Post>().toList();
+        if (fromStart && posts.isNotEmpty) await Db.clearSource(source);
         await Db.savePosts(source, posts);
-        if (!fromStart) await Db.setCursor(source, pg.after);
+        if (fromStart || !done) await Db.setCursor(source, pg.after);
+        markFetched(source);
         return posts.length;
       }
       rethrow;

@@ -137,6 +137,12 @@ class Db {
         conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  static Future<void> clearSource(String source) async {
+    final d = await db;
+    await d.delete('posts', where: 'source=?', whereArgs: [source]);
+    await d.delete('cursors', where: 'source=?', whereArgs: [source]);
+  }
+
   static Future<void> clearAll() async {
     final d = await db;
     await d.delete('posts');
