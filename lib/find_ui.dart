@@ -11,6 +11,7 @@ import 'dedupe.dart';
 import 'filters.dart';
 import 'find.dart';
 import 'glass.dart';
+import 'backend/reddit_urls.dart';
 import 'models.dart';
 import 'viewer.dart';
 
@@ -161,7 +162,7 @@ void openPost(BuildContext context, Post p) {
     Navigator.push(context, MaterialPageRoute(builder: (_) => Viewer(entries: flatten([p]), start: 0)));
     return;
   }
-  final u = isSelfPost(p) ? 'https://www.reddit.com${p.permalink}' : linkUrl(p);
+  final u = isSelfPost(p) ? normalizeRedditUrl(p.permalink) : linkUrl(p);
   if (u.startsWith('http')) launchUrl(Uri.parse(u), mode: LaunchMode.externalApplication);
 }
 
@@ -206,7 +207,7 @@ Future<void> showTileMenu(BuildContext context, Post p, MediaItem? item, List<Po
             title: const Text('Open on Reddit'),
             onTap: () {
               Navigator.pop(ctx);
-              launchUrl(Uri.parse('https://www.reddit.com${p.permalink}'), mode: LaunchMode.externalApplication);
+              launchUrl(Uri.parse(normalizeRedditUrl(p.permalink)), mode: LaunchMode.externalApplication);
             },
           ),
         ]),

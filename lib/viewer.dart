@@ -9,6 +9,7 @@ import 'archive_ui.dart';
 import 'clean_image.dart';
 import 'download.dart';
 import 'filters.dart';
+import 'backend/reddit_urls.dart';
 import 'models.dart';
 import 'player.dart';
 import 'source_bar.dart';
@@ -106,7 +107,7 @@ class _ViewerState extends State<Viewer> {
                     onPressed: () => copyPostLink(context, e.post)),
                 IconButton(
                     tooltip: 'Open in browser', icon: const Icon(Icons.open_in_new),
-                    onPressed: () => launchUrl(Uri.parse('https://www.reddit.com${e.post.permalink}'), mode: LaunchMode.externalApplication)),
+                    onPressed: () => launchUrl(Uri.parse(postLink(e.post)), mode: LaunchMode.externalApplication)),
               ],
             )
           : null,
@@ -279,7 +280,7 @@ class PhotoFallbackState extends State<PhotoFallback> {
 }
 
 /// Reddit link of a post, for copying or sharing.
-String postLink(Post p) => p.permalink.startsWith('http') ? p.permalink : 'https://www.reddit.com${p.permalink}';
+String postLink(Post p) => normalizeRedditUrl(p.permalink);
 
 /// Copies the post's Reddit link and says so.
 Future<void> copyPostLink(BuildContext context, Post p) async {

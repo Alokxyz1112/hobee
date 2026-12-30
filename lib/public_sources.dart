@@ -307,7 +307,7 @@ class RedditRss {
       throw PublicFail('rate-limited (HTTP 429)', 'Reddit asked to wait; skipping RSS until ${shortTime(until)}');
     }
     PublicFail? lastErr;
-    for (final host in const ['www.reddit.com', 'old.reddit.com']) {
+    for (final host in const ['www.reddit.com']) {
       final u = Uri.https(host, path, q);
       try {
         var r = await _get(u, ua, 'application/atom+xml', timeout: const Duration(seconds: 10));

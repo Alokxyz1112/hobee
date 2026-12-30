@@ -5,6 +5,9 @@ import 'list_footer.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'glass.dart';
 import 'api.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/http_client.dart';
+import 'backend/media_recovery.dart';
 import 'auth.dart';
 import 'web_session.dart';
 import 'archive.dart';
@@ -107,13 +110,14 @@ class _GalleryScreenState extends State<GalleryScreen> {
     Auth.i.addListener(_onSessionChanged);
     liveRefreshNonce.addListener(_onLiveRefresh);
     sc.addListener(() {
-      if (sc.position.pixels > sc.position.maxScrollExtent - 1200) _more();
+      if (sc.position.pixels > sc.position.maxScrollExtent - AdaptiveLoop.i.tuned.prefetchDistancePx) _more();
     });
     _switch();
   }
 
   @override
   void dispose() {
+    _fetchCancel?.cancel();
     _retryT?.cancel();
     currentSource.removeListener(_switch);
     subSort.removeListener(_switchSort);
@@ -182,7 +186,8 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   Future<void> _fromDb() async {
     final src = effectiveSource();
-    final all = await Db.load(src);
+    final rawAll = await Db.load(src);
+    final all = dedupePostsById(rawAll.where((p) => !isDeletedOrRemovedPost(p)));
     if (!mounted || src != effectiveSource()) return;
     _all = all;
     // Show posts right away; duplicate grouping catches up once saved hashes are read.
@@ -279,11 +284,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
   /// hidden (the list may not fill the screen, so no scroll event would ever come and 'Load more' would sit there).
   void _nearEnd() {
     if (!mounted || !sc.hasClients || loading || done || bulk || error != null || _noGrow >= 5) return;
-    if (sc.position.pixels > sc.position.maxScrollExtent - 1200) _more();
+    if (sc.position.pixels > sc.position.maxScrollExtent - AdaptiveLoop.i.tuned.prefetchDistancePx) _more();
   }
 
   void _checkEndSoon() => WidgetsBinding.instance.addPostFrameCallback((_) => _nearEnd());
 
+  CancelToken? _fetchCancel;
   int _errRetry = 0;
   Timer? _retryT;
   int _noGrow = 0; // auto-loads in a row that added nothing visible; stop after a few until the user scrolls
@@ -297,7 +303,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
     var again = false;
     try {
       // Hard cap: whatever stalls underneath, the spinner turns into an error with Retry.
-      final n = await Api.fetchMore(src).timeout(const Duration(seconds: 120), onTimeout: () => throw TimeoutException('No response in 2 minutes, tap Retry'));
+      _fetchCancel?.cancel();
+      final tok = CancelToken();
+      _fetchCancel = tok;
+      final n = await Api.fetchMore(src, cancel: tok).timeout(const Duration(seconds: 120), onTimeout: () => throw TimeoutException('No response in 2 minutes, tap Retry'));
       if (src != effectiveSource()) {
         // Switched source mid-load; the new source's first page was skipped by the guard above.
         again = entries.isEmpty;
@@ -306,8 +315,14 @@ class _GalleryScreenState extends State<GalleryScreen> {
         final (_, d) = await Db.cursor(src);
         done = d;
         await _fromDb();
-        // Keep fetching if this page had no media but more pages exist.
-        again = !done && sc.hasClients && sc.position.maxScrollExtent < 600 && dateRange.value == null && _auto < 6;
+        // Keep fetching if this page was sparse under Images/Videos/Galleries filters or screen isn't filled yet.
+        final isMediaFilter = mediaFilter.value == MediaFilter.images ||
+            mediaFilter.value == MediaFilter.videos ||
+            mediaFilter.value == MediaFilter.galleries;
+        final addedTiles = entries.length - before;
+        final needMoreMedia = isMediaFilter && addedTiles < 12 && entries.length < 36;
+        again = !done && dateRange.value == null && _auto < 6 &&
+            (needMoreMedia || (sc.hasClients && sc.position.maxScrollExtent < 600));
         // Search on a subreddit: keep paging in the background until enough matches, for a while.
         if (!done && !again && isSubSearch(src) && Rel.queryText().trim().isNotEmpty &&
             keepSearching(shown: _shown, pages: _bg, spent: DateTime.now().difference(_bgStart))) {
@@ -318,6 +333,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
       _errRetry = 0;
       _noGrow = entries.length > before ? 0 : _noGrow + 1;
     } catch (e) {
+      if (e is CancelledException) return;
       if (src == effectiveSource()) {
         // One quiet retry before showing the button: most failures are a host hiccup.
         if (_errRetry < 1) {
@@ -659,6 +675,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   frameBuilder: (_, child, frame, sync) => sync ? child : AnimatedOpacity(opacity: frame == null ? 0 : 1, duration: const Duration(milliseconds: 180), child: child),
                                   errorBuilder: (_, _, _) => Container(color: cs.surfaceContainerHighest, child: const Icon(Icons.broken_image))),
                           if (deep) Positioned(left: 4, bottom: 4, child: StatusBadge(e.post)),
+                          if (e.post.recovered)
+                            Positioned(
+                              left: 4,
+                              top: 4,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.72), borderRadius: BorderRadius.circular(4)),
+                                child: const Text('Recovered', style: TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.w600)),
+                              ),
+                            ),
                           if (!deep && e.index == 0) Positioned(left: 3, bottom: 3, right: 30, child: Align(alignment: Alignment.bottomLeft, child: TileAuthor(e.post.author))),
                           if (e.item.type != MediaType.image)
                             const Positioned(right: 4, top: 4, child: _Badge(Icons.play_arrow_rounded)),

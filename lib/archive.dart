@@ -14,7 +14,7 @@ import 'models.dart';
 import 'public_sources.dart';
 import 'web_session.dart';
 
-const appVersion = '1.7.2';
+const appVersion = '1.7.3';
 const _ua = 'android:com.alok.hobee:v$appVersion (gallery app)';
 
 /// Archive providers. Order + enabled state are user-configurable in Settings.
@@ -107,6 +107,7 @@ void resetAllLiveGates() {
   RedditRss.clearCooldown();
   GuestReddit.reset();
   ArchiveHealth.reset();
+  Api.selector.resetCooldowns();
   // Hide any stale live-blocked banner immediately before reloading.
   if (archiveStatus.value.any(isLiveBlockedStatus)) {
     archiveStatus.value = archiveStatus.value.where((s) => !isLiveBlockedStatus(s)).toList();
@@ -1118,7 +1119,7 @@ class Archive {
   /// with a realistic mobile browser User-Agent and over18 cookie when allowed).
   static Future<Map> _publicListing(String name, String? after, {bool includeOver18 = false}) async {
     _Unavailable? lastErr;
-    for (final host in const ['www.reddit.com', 'old.reddit.com']) {
+    for (final host in const ['www.reddit.com']) {
       final u = Uri.https(host, '/user/$name/submitted.json', {
         'limit': '100',
         'raw_json': '1',

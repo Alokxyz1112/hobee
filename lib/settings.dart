@@ -8,6 +8,9 @@ import 'package:flutter/material.dart';
 import 'glass.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'archive.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/local_archive.dart';
+import 'backend/media_recovery.dart';
 import 'download.dart';
 import 'web_session.dart';
 import 'public_sources.dart';
@@ -469,6 +472,152 @@ class _SettingsScreenState extends State<SettingsScreen> {
               }
             },
           ),
+        ),
+        const Divider(),
+        const ListTile(
+          dense: true,
+          title: Text('Recovery & local archive'),
+          subtitle: Text('Hobee saves live posts locally so deleted media can be recovered fast, with PullPush, Arctic Shift, and Wayback as backups.'),
+        ),
+        ValueListenableBuilder(
+          valueListenable: showRecoveredPosts,
+          builder: (_, on, _) => SwitchListTile(
+            key: const Key('show-recovered-toggle'),
+            title: const Text('Show recovered deleted posts'),
+            subtitle: const Text('Try to recover deleted titles, text and media from local archive and public mirrors.'),
+            value: on,
+            onChanged: (v) => setShowRecoveredPosts(v),
+          ),
+        ),
+        ValueListenableBuilder(
+          valueListenable: LocalArchive.maxCacheMb,
+          builder: (_, mb, _) => ListTile(
+            key: const Key('local-archive-cap-tile'),
+            leading: const Icon(Icons.storage_outlined),
+            title: const Text('Local archive media cache limit'),
+            subtitle: Text(mb >= 1024 ? '${(mb / 1024).toStringAsFixed(mb % 1024 == 0 ? 0 : 1)} GB' : '$mb MB'),
+            onTap: () async {
+              final picked = await showDialog<int>(
+                context: context,
+                builder: (ctx) => SimpleDialog(
+                  title: const Text('Local archive cache limit'),
+                  children: [
+                    for (final opt in const [256, 512, 1024, 2048, 5120])
+                      SimpleDialogOption(
+                        onPressed: () => Navigator.pop(ctx, opt),
+                        child: Text(opt >= 1024 ? '${opt ~/ 1024} GB${opt == 1024 ? ' (default)' : ''}' : '$opt MB'),
+                      ),
+                  ],
+                ),
+              );
+              if (picked != null) await LocalArchive.setMaxCacheMb(picked);
+            },
+          ),
+        ),
+        ListTile(
+          key: const Key('clear-local-archive-tile'),
+          leading: const Icon(Icons.cleaning_services_outlined),
+          title: const Text('Clear local archive'),
+          subtitle: const Text('Delete locally archived posts, comments and cached media.'),
+          onTap: () async {
+            await LocalArchive.i.clearAll();
+            MediaRecovery.i.clearCache();
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Local archive cleared')));
+            }
+          },
+        ),
+        ValueListenableBuilder(
+          valueListenable: LocalArchive.customArchiveHost,
+          builder: (_, host, _) => ListTile(
+            key: const Key('custom-archive-host-tile'),
+            leading: const Icon(Icons.cloud_queue_outlined),
+            title: const Text('Custom archive host (optional)'),
+            subtitle: Text(host.isEmpty ? 'Not set (PullPush/Arctic Shift-compatible API)' : host),
+            onTap: () async {
+              final c = TextEditingController(text: host);
+              final v = await showDialog<String>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Custom archive host'),
+                  content: TextField(
+                    controller: c,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      labelText: 'Hostname (leave blank to disable)',
+                      hintText: 'archive.example.com',
+                    ),
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
+                  ],
+                ),
+              );
+              c.dispose();
+              if (v != null) await LocalArchive.setCustomArchiveHost(v);
+            },
+          ),
+        ),
+        ListTile(
+          key: const Key('backend-diagnostics-tile'),
+          leading: const Icon(Icons.speed_outlined),
+          title: const Text('Backend diagnostics & rankings'),
+          subtitle: const Text('View learned route speed, success rates and auto-tuned parameters.'),
+          onTap: () {
+            showDialog<void>(
+              context: context,
+              builder: (ctx) => ListenableBuilder(
+                listenable: AdaptiveLoop.i,
+                builder: (_, _) {
+                  final list = AdaptiveLoop.i.allTelemetry;
+                  final tuned = AdaptiveLoop.i.tuned;
+                  return AlertDialog(
+                    title: const Text('Backend diagnostics'),
+                    content: SizedBox(
+                      width: double.maxFinite,
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Auto-tuned: page=${tuned.pageSize}, prefetch=${tuned.prefetchDistancePx.round()}px, timeout=${tuned.requestTimeout.inSeconds}s',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 10),
+                            if (list.isEmpty)
+                              const Text('No route telemetry recorded yet. Browse a feed to populate rankings.', style: TextStyle(fontSize: 13))
+                            else
+                              for (final t in list)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Text(
+                                    '${t.routeId}: score=${t.score().toStringAsFixed(2)} | ok=${(t.ewmaSuccess * 100).round()}% | ${t.ewmaLatencyMs.round()}ms | media/pg=${t.ewmaMediaPerPage.toStringAsFixed(1)}${t.lastError != null ? ' | err: ${t.lastError}' : ''}',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () async {
+                          await AdaptiveLoop.i.reset();
+                          if (ctx.mounted) {
+                            ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Learned stats reset')));
+                          }
+                        },
+                        child: const Text('Reset stats'),
+                      ),
+                      FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+                    ],
+                  );
+                },
+              ),
+            );
+          },
         ),
         const Divider(),
         ListTile(

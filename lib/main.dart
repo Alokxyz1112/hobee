@@ -9,6 +9,12 @@ import 'archive.dart';
 import 'public_sources.dart';
 import 'auth.dart';
 import 'download.dart';
+import 'package:app_links/app_links.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/local_archive.dart';
+import 'backend/media_recovery.dart';
+import 'backend/reddit_urls.dart';
+import 'backend/scheduler.dart';
 import 'web_session.dart';
 import 'filters.dart';
 import 'deep_search.dart';
@@ -56,6 +62,9 @@ Future<void> _main() async {
   await _safe('suggest', () async => sp.remove('suggestPrefs'));
   await _safe('video', VideoPrefs.load);
   await _safe('download', DownloadConfig.load);
+  await _safe('adaptiveLoop', AdaptiveLoop.i.load);
+  await _safe('localArchive', LocalArchive.loadPrefs);
+  await _safe('recoveryPrefs', loadRecoveryPrefs);
   await _safe('webSession', RedditWebSession.i.init);
   await _safe('auth', Auth.i.init);
   // Thumbs are decoded at display size (cacheWidth), so 120 MB holds plenty without OOM pressure on big lists.
@@ -66,7 +75,7 @@ Future<void> _main() async {
   // Startup counts as finished once the first frames are on screen. The old fixed 6 s timer also fired safe
   // mode when the app was simply closed or swiped away during those first seconds.
   WidgetsBinding.instance.addPostFrameCallback((_) => Timer(const Duration(seconds: 2), () => sp.setBool('booting', false)));
-  AppLifecycleListener(onPause: () => sp.setBool('booting', false), onDetach: () => sp.setBool('booting', false));
+  AppLifecycleListener(onPause: () => sp.setBool('booting', false), onDetach: () { sp.setBool('booting', false); BackendScheduler.i.cancelAll(); });
 }
 
 /// One failing restore must never stop the app from opening.
@@ -127,6 +136,21 @@ class _HomeState extends State<Home> {
   int tab = 0;
   String homeSrc = currentSource.value;
 
+  StreamSubscription<Uri>? _linkSub;
+
+  void _handleIncomingUri(Uri uri) {
+    final target = parseRedditLink(uri.toString());
+    if (target == null) return;
+    final src = target.toSource();
+    if (src != null) {
+      currentSource.value = src;
+      mainTab.value = 0;
+    } else if (target.subreddit != null) {
+      currentSource.value = 'r/${target.subreddit}';
+      mainTab.value = 0;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -134,6 +158,13 @@ class _HomeState extends State<Home> {
     RedditWebSession.i.addListener(_r);
     mainTab.addListener(_tab);
     deepSource.addListener(_syncDeep);
+    if (!WidgetsBinding.instance.runtimeType.toString().contains('Test')) {
+      try {
+        final links = AppLinks();
+        links.getInitialLink().then((u) { if (u != null && mounted) _handleIncomingUri(u); }).catchError((_) {});
+        _linkSub = links.uriLinkStream.listen((u) { if (mounted) _handleIncomingUri(u); }, onError: (_) {});
+      } catch (_) {}
+    }
   }
 
   void _r() => mounted ? setState(() {}) : null;
@@ -158,6 +189,7 @@ class _HomeState extends State<Home> {
 
   @override
   void dispose() {
+    _linkSub?.cancel();
     Auth.i.removeListener(_r);
     RedditWebSession.i.removeListener(_r);
     mainTab.removeListener(_tab);

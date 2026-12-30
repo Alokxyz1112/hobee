@@ -69,6 +69,8 @@ class Post {
   Post(this.id, this.title, this.subreddit, this.author, this.permalink, this.created, this.media, this.raw);
 
   DateTime get date => DateTime.fromMillisecondsSinceEpoch(created * 1000);
+  bool get recovered => raw['_hobee_recovered'] == true;
+  String? get recoveredVia => raw['_hobee_recovered_via'] as String?;
 
   static Post? fromJson(Map<String, dynamic> d) {
     if (d['title'] == null) return null; // comments etc.
@@ -103,7 +105,7 @@ List<MediaItem> parseMedia(Map<String, dynamic> d0) {
   final thumb = _thumb(d);
 
   // Gallery
-  if (d['is_gallery'] == true && d['media_metadata'] is Map) {
+  if ((d['is_gallery'] == true || d['media_metadata'] is Map) && d['media_metadata'] is Map) {
     final meta = d['media_metadata'] as Map;
     final items = (d['gallery_data']?['items'] as List?) ?? meta.keys.map((k) => {'media_id': k}).toList();
     for (final it in items) {
@@ -234,12 +236,24 @@ List<MediaItem> parseMedia(Map<String, dynamic> d0) {
     return out;
   }
 
-  // Last resort for picture posts: preview source, then the small thumbnail field.
-  if (galleryNoMeta || d['post_hint'] == 'image' || url.contains('imgur.com')) {
+  // Broad preview.images fallback so posts with valid Reddit previews (including imgur albums,
+  // crossposts, and image hosts without extensions) still surface their media instead of empty cards.
+  if (out.isEmpty) {
     String full = '';
-    try { full = unesc(d['preview']['images'][0]['source']['url']); } catch (_) {}
-    if (full.isEmpty) full = thumb;
-    if (full.isNotEmpty) out.add(imageItem(full, thumb));
+    try {
+      final src = d['preview']['images'][0]['source'];
+      final w = (src['width'] as num?)?.toInt() ?? 0;
+      final h = (src['height'] as num?)?.toInt() ?? 0;
+      if (w >= 140 && h >= 140) {
+        full = unesc(src['url'] ?? '');
+      }
+    } catch (_) {}
+    if (full.isEmpty && (galleryNoMeta || d['post_hint'] == 'image' || url.contains('imgur.com'))) {
+      full = thumb;
+    }
+    if (full.isNotEmpty && !full.contains('removed.png')) {
+      out.add(imageItem(full, thumb));
+    }
   }
   return out;
 }

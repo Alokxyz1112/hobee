@@ -275,7 +275,7 @@ class RedditWebSession extends ChangeNotifier {
     }
   }
 
-  /// Resolve the signed-in Reddit username via /api/v1/me or old.reddit.com/api/me.json.
+  /// Resolve the signed-in Reddit username via oauth.reddit.com/api/v1/me or www.reddit.com/api/me.json.
   Future<String?> fetchUsername() async {
     if (!signedIn) return null;
     try {
@@ -289,7 +289,7 @@ class RedditWebSession extends ChangeNotifier {
       }
     } catch (_) {}
     try {
-      final j = await _getOldRedditJson('/api/me.json', const {}, includeOver18: false);
+      final j = await getWwwJson('/api/me.json', includeOver18: false);
       final d = j['data'];
       final n = d is Map ? d['name'] as String? : null;
       if (n != null && n.isNotEmpty) {
@@ -311,14 +311,12 @@ class RedditWebSession extends ChangeNotifier {
     return parts.join('; ');
   }
 
-  /// Fetch Reddit JSON using the signed-in web session:
-  /// 1) oauth.reddit.com with Bearer token_v2 (auto-refreshing if expired)
-  /// 2) old.reddit.com with session cookies + over18 cookie
-  Future<Map<String, dynamic>> getJson(
+  /// Fetch Reddit JSON from oauth.reddit.com with Bearer token_v2 (auto-refreshing on 401).
+  Future<Map<String, dynamic>> getOAuthJson(
     String path, {
     Map<String, String>? query,
     bool includeOver18 = false,
-    Duration timeout = const Duration(seconds: 12),
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     if (!signedIn) throw const WebSessionException('Not signed in');
     final normPath = path.startsWith('/') ? path : '/$path';
@@ -328,68 +326,81 @@ class RedditWebSession extends ChangeNotifier {
       ...?query,
     };
 
-    if (!_tokenFresh) {
+    if (!_tokenFresh && _redditSession != null && _redditSession!.isNotEmpty) {
       try {
         await refreshToken();
       } catch (_) {}
     }
 
-    if (_tokenV2 != null && _tokenV2!.isNotEmpty) {
-      final client = clientFactory();
-      try {
-        final r = await client.get(
-          Uri.https('oauth.reddit.com', normPath, q),
-          headers: {
-            'Authorization': 'Bearer $_tokenV2',
-            'User-Agent': browserUserAgent,
-            'Accept': 'application/json',
-            if (includeOver18) 'Cookie': 'over18=1',
-          },
-        ).timeout(timeout);
-        if (r.statusCode == 401) {
-          await refreshToken();
-          if (_tokenV2 != null && _tokenV2!.isNotEmpty) {
-            final r2 = await client.get(
-              Uri.https('oauth.reddit.com', normPath, q),
-              headers: {
-                'Authorization': 'Bearer $_tokenV2',
-                'User-Agent': browserUserAgent,
-                'Accept': 'application/json',
-                if (includeOver18) 'Cookie': 'over18=1',
-              },
-            ).timeout(timeout);
-            if (r2.statusCode == 200 && !r2.body.trimLeft().startsWith('<')) {
-              final j = jsonDecode(r2.body);
-              if (j is Map) return Map<String, dynamic>.from(j);
-            }
-          }
-        } else if (r.statusCode == 200 && !r.body.trimLeft().startsWith('<')) {
-          final j = jsonDecode(r.body);
-          if (j is Map) return Map<String, dynamic>.from(j);
-        }
-      } catch (_) {
-        // Fall through to old.reddit.com with cookies.
-      } finally {
-        client.close();
-      }
+    if (_tokenV2 == null || _tokenV2!.isEmpty) {
+      throw const WebSessionException('No OAuth bearer token available');
     }
 
-    final jsonPath = normPath.endsWith('.json') || normPath.startsWith('/api/')
-        ? normPath
-        : '$normPath.json';
-    return _getOldRedditJson(jsonPath, q, includeOver18: includeOver18, timeout: timeout);
-  }
-
-  Future<Map<String, dynamic>> _getOldRedditJson(
-    String path,
-    Map<String, String> q, {
-    required bool includeOver18,
-    Duration timeout = const Duration(seconds: 12),
-  }) async {
     final client = clientFactory();
     try {
       final r = await client.get(
-        Uri.https('old.reddit.com', path, q),
+        Uri.https('oauth.reddit.com', normPath, q),
+        headers: {
+          'Authorization': 'Bearer $_tokenV2',
+          'User-Agent': 'android:com.alok.hobee:v1.7.3 (by /u/hobee_app)',
+          'Accept': 'application/json',
+          if (includeOver18) 'Cookie': 'over18=1',
+        },
+      ).timeout(timeout);
+      if (r.statusCode == 401 && _redditSession != null && _redditSession!.isNotEmpty) {
+        await refreshToken();
+        if (_tokenV2 != null && _tokenV2!.isNotEmpty) {
+          final r2 = await client.get(
+            Uri.https('oauth.reddit.com', normPath, q),
+            headers: {
+              'Authorization': 'Bearer $_tokenV2',
+              'User-Agent': 'android:com.alok.hobee:v1.7.3 (by /u/hobee_app)',
+              'Accept': 'application/json',
+              if (includeOver18) 'Cookie': 'over18=1',
+            },
+          ).timeout(timeout);
+          if (r2.statusCode == 200 && !r2.body.trimLeft().startsWith('<')) {
+            final j = jsonDecode(r2.body);
+            if (j is Map) return Map<String, dynamic>.from(j);
+          }
+          throw WebSessionException('HTTP ${r2.statusCode} from oauth.reddit.com');
+        }
+      }
+      if (r.statusCode != 200) {
+        throw WebSessionException('HTTP ${r.statusCode} from oauth.reddit.com');
+      }
+      if (r.body.trimLeft().startsWith('<')) {
+        throw const WebSessionException('HTML page instead of JSON from oauth.reddit.com');
+      }
+      final j = jsonDecode(r.body);
+      if (j is! Map) throw const WebSessionException('Unexpected JSON from oauth.reddit.com');
+      return Map<String, dynamic>.from(j);
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Fetch Reddit JSON from normal www.reddit.com using session cookies (never old.reddit.com).
+  Future<Map<String, dynamic>> getWwwJson(
+    String path, {
+    Map<String, String>? query,
+    bool includeOver18 = false,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    if (!signedIn) throw const WebSessionException('Not signed in');
+    final normPath = path.startsWith('/') ? path : '/$path';
+    final jsonPath = normPath.endsWith('.json') || normPath.startsWith('/api/')
+        ? normPath
+        : '$normPath.json';
+    final q = <String, String>{
+      'raw_json': '1',
+      if (includeOver18) 'include_over_18': 'on',
+      ...?query,
+    };
+    final client = clientFactory();
+    try {
+      final r = await client.get(
+        Uri.https('www.reddit.com', jsonPath, q),
         headers: {
           'User-Agent': browserUserAgent,
           'Accept': 'application/json',
@@ -397,16 +408,32 @@ class RedditWebSession extends ChangeNotifier {
         },
       ).timeout(timeout);
       if (r.statusCode != 200) {
-        throw WebSessionException('HTTP ${r.statusCode} from old.reddit.com');
+        throw WebSessionException('HTTP ${r.statusCode} from www.reddit.com');
       }
       if ((r.headers['content-type'] ?? '').contains('html') || r.body.trimLeft().startsWith('<')) {
-        throw const WebSessionException('HTML page instead of JSON');
+        throw const WebSessionException('HTML page instead of JSON from www.reddit.com');
       }
       final j = jsonDecode(r.body);
-      if (j is! Map) throw const WebSessionException('Unexpected JSON');
+      if (j is! Map) throw const WebSessionException('Unexpected JSON from www.reddit.com');
       return Map<String, dynamic>.from(j);
     } finally {
       client.close();
+    }
+  }
+
+  /// Fetch Reddit JSON using the signed-in web session:
+  /// 1) oauth.reddit.com with Bearer token_v2 (auto-refreshing if expired)
+  /// 2) normal www.reddit.com with session cookies + over18 cookie
+  Future<Map<String, dynamic>> getJson(
+    String path, {
+    Map<String, String>? query,
+    bool includeOver18 = false,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    try {
+      return await getOAuthJson(path, query: query, includeOver18: includeOver18, timeout: timeout);
+    } catch (_) {
+      return getWwwJson(path, query: query, includeOver18: includeOver18, timeout: timeout);
     }
   }
 

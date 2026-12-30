@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'list_footer.dart';
 import 'glass.dart';
 import 'api.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/http_client.dart';
+import 'backend/media_recovery.dart';
 import 'auth.dart';
 import 'web_session.dart';
 import 'archive.dart';
@@ -54,6 +57,8 @@ class _FeedScreenState extends State<FeedScreen> {
 
   bool loading = false, done = false;
   String? error;
+  CancelToken? _fetchCancel;
+  int _auto = 0;
 
   bool _active = true;
   String? _loaded;
@@ -99,13 +104,14 @@ class _FeedScreenState extends State<FeedScreen> {
     Auth.i.addListener(_onSessionChanged);
     liveRefreshNonce.addListener(_onLiveRefresh);
     sc.addListener(() {
-      if (sc.position.pixels > sc.position.maxScrollExtent - 800) _more();
+      if (sc.position.pixels > sc.position.maxScrollExtent - AdaptiveLoop.i.tuned.prefetchDistancePx) _more();
     });
     _load();
   }
 
   @override
   void dispose() {
+    _fetchCancel?.cancel();
     currentSource.removeListener(_load);
     subSort.removeListener(_load);
     viewFilters.removeListener(_applySoon);
@@ -122,7 +128,7 @@ class _FeedScreenState extends State<FeedScreen> {
     if (!_active) return;
     final src = effectiveSource();
     _loaded = src;
-    final p = await Db.load(src);
+    final p = dedupePostsById((await Db.load(src)).where((x) => !isDeletedOrRemovedPost(x)));
     await Dedupe.warm(p);
     final (_, d) = await Db.cursor(src);
     if (src != effectiveSource()) return;
@@ -138,23 +144,37 @@ class _FeedScreenState extends State<FeedScreen> {
   DateTime _bgStart = DateTime.now();
   Future<void> _more({bool auto = false}) async {
     if (loading || done) return;
-    if (!auto) { _bg = 0; _bgStart = DateTime.now(); }
+    if (!auto) { _auto = 0; _bg = 0; _bgStart = DateTime.now(); }
+    final beforeCount = posts.length;
     setState(() { loading = true; error = null; });
     final src = effectiveSource();
     var switched = false;
     try {
-      await Api.fetchMore(src).timeout(const Duration(seconds: 120), onTimeout: () => throw TimeoutException('No response in 2 minutes, tap Retry'));
+      _fetchCancel?.cancel();
+      final tok = CancelToken();
+      _fetchCancel = tok;
+      await Api.fetchMore(src, cancel: tok).timeout(const Duration(seconds: 120), onTimeout: () => throw TimeoutException('No response in 2 minutes, tap Retry'));
       final (_, d) = await Db.cursor(src);
-      final p = await Db.load(src);
+      final p = dedupePostsById((await Db.load(src)).where((x) => !isDeletedOrRemovedPost(x)));
       if (src == effectiveSource()) { _all = p; posts = _filter(p); done = d; }
       else { switched = true; }
     } catch (e) {
+      if (e is CancelledException) return;
       if (src == effectiveSource()) error = 'Couldn\'t load more: ${'$e'.replaceFirst('Exception: ', '')}';
     } finally {
       if (mounted) setState(() => loading = false);
     }
     // Source changed while this page was loading: the new source's first page was skipped by the guard.
     if (switched && mounted && _all.isEmpty) { _more(); return; }
+    // Auto-paginate sparse pages when Images/Videos/Galleries filter is active.
+    final isMediaFilter = mediaFilter.value == MediaFilter.images ||
+        mediaFilter.value == MediaFilter.videos ||
+        mediaFilter.value == MediaFilter.galleries;
+    if (mounted && !done && error == null && src == effectiveSource() && isMediaFilter && (posts.length - beforeCount) < 10 && _auto < 6) {
+      _auto++;
+      await _more(auto: true);
+      return;
+    }
     // Search on a subreddit: keep paging older posts for a while instead of making the user tap.
     if (mounted && !done && error == null && src == effectiveSource() && isSubSearch(src) && Rel.queryText().trim().isNotEmpty &&
         keepSearching(shown: posts.length, pages: _bg, spent: DateTime.now().difference(_bgStart))) {

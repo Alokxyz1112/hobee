@@ -3,17 +3,27 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'archive.dart';
 import 'auth.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/http_client.dart';
+import 'backend/media_recovery.dart';
+import 'backend/reddit_routes.dart';
+import 'backend/route_selector.dart';
 import 'db.dart';
 import 'filters.dart';
 import 'guest_reddit.dart';
-import 'models.dart';
-import 'public_sources.dart';
 import 'sub_search.dart';
 import 'web_session.dart';
 
 class Api {
+  /// Adaptive, live-first RouteSelector with per-route health & cooldowns.
+  static RouteSelector selector = buildDefaultRouteSelector();
+
   /// Tracks when each source was last refreshed from live Reddit during this run.
   static final Map<String, DateTime> lastFetched = {};
+
+  /// Observable state so the UI can show a subtle fallback indicator only when all live routes failed.
+  static final ValueNotifier<bool> lastRouteWasArchive = ValueNotifier<bool>(false);
+  static final ValueNotifier<String> lastRouteId = ValueNotifier<String>('');
 
   @visibleForTesting
   static DateTime Function() now = DateTime.now;
@@ -37,28 +47,26 @@ class Api {
     }
   }
 
-  static bool _isPersonalPath(String path) {
-    const personal = {'/best', '/hot', '/new', '/top', '/rising'};
-    if (personal.contains(path)) return true;
-    return path.contains('/saved') || path.contains('/upvoted');
-  }
-
-  /// Fetches Reddit JSON preferring:
-  /// 1) Signed-in web session (RedditWebSession, no API key)
-  /// 2) Legacy OAuth (Auth, if configured)
-  /// 3) Guest mobile OAuth (GuestReddit, no sign-in required)
+  /// Direct JSON lookup (used by search, user/subreddit metadata, etc.):
+  /// 1) Signed-in OAuth (oauth.reddit.com)
+  /// 2) Signed-in normal www.reddit.com JSON
+  /// 3) Legacy API-key OAuth (Auth)
+  /// 4) Guest mobile OAuth (oauth.reddit.com)
+  /// Always falls through on 403 to the next working route instead of failing on one host.
   static Future<Map<String, dynamic>> get(String path, [Map<String, String>? q]) async {
     final includeOver18 = !hideAdult.value;
     Object? lastErr;
 
     if (RedditWebSession.i.signedIn) {
       try {
-        return await RedditWebSession.i.getJson(path, query: q, includeOver18: includeOver18);
+        return await RedditWebSession.i.getOAuthJson(path, query: q, includeOver18: includeOver18);
       } catch (e) {
         lastErr = e;
-        // For signed-in personal feeds (/best, /hot, /saved, etc.), surface the real
-        // error (e.g. HTTP 403 / blocked) instead of letting guest OAuth mask it.
-        if (_isPersonalPath(path) && !Auth.i.loggedIn) rethrow;
+      }
+      try {
+        return await RedditWebSession.i.getWwwJson(path, query: q, includeOver18: includeOver18);
+      } catch (e) {
+        lastErr = e;
       }
     }
 
@@ -82,13 +90,17 @@ class Api {
       }
     }
 
-    // Guest mobile OAuth (works without login or API key)
+    // Guest mobile OAuth (works without login or API key; map personal home paths to /r/popular).
     try {
-      final guestPath = path.endsWith('.json') || path.startsWith('/api/') ? path : '$path.json';
-      return await GuestReddit.getJson(guestPath, query: q, includeOver18: includeOver18);
+      var guestPath = path;
+      if (const {'/best', '/hot', '/new', '/top', '/rising'}.contains(guestPath)) {
+        final s = guestPath.substring(1);
+        guestPath = '/r/popular/${s == 'best' ? 'hot' : s}';
+      }
+      final gp = guestPath.endsWith('.json') || guestPath.startsWith('/api/') ? guestPath : '$guestPath.json';
+      return await GuestReddit.getJson(gp, query: q, includeOver18: includeOver18);
     } catch (e) {
-      lastErr ??= e;
-      if (!RedditWebSession.i.signedIn) lastErr = e;
+      lastErr = e;
     }
 
     throw lastErr;
@@ -116,50 +128,45 @@ class Api {
     return st.length > 1 ? st[1] : null;
   }
 
-  /// Fetch next page for source, cache it, return number of new posts. Returns -1 if done.
-  static Future<int> fetchMore(String source, {bool fromStart = false}) async {
+  /// Fetch next page for source through the adaptive live-first RouteSelector,
+  /// deduplicate by post id, filter/recover deleted posts, cache in SQLite,
+  /// and return number of posts loaded (-1 if end of feed).
+  static Future<int> fetchMore(String source, {bool fromStart = false, CancelToken? cancel}) async {
     if (isSubSearch(source)) return SubSearch.fetchMore(source, fromStart: fromStart);
     if (isDeep(source)) return Archive.fetchMore(source, fromStart: fromStart);
     final (after, done) = await Db.cursor(source);
     if (done && !fromStart) return -1;
 
-    try {
-      final j = await get(pathFor(source), {
-        'limit': '100',
-        if (!fromStart && after != null) 'after': after,
+    final req = FeedRequest(
+      source: source,
+      path: pathFor(source),
+      query: {
         if (source == 'saved') 'type': 'links',
         if (source.startsWith('u/') && source.contains('|')) 'sort': source.split('|')[1].split(':')[0],
         if (_timeFor(source) != null) 't': _timeFor(source)!,
-      });
-      final children = (j['data']['children'] as List);
-      final posts = children
-          .where((c) => c['kind'] == 't3')
-          .map((c) => Post.fromJson(Map<String, dynamic>.from(c['data'])))
-          .whereType<Post>()
-          .toList();
-      if (fromStart && posts.isNotEmpty) {
-        // Replace stale cached/archive rows so old posts don't linger when live works.
-        await Db.clearSource(source);
-      }
-      await Db.savePosts(source, posts);
-      if (fromStart || !done) await Db.setCursor(source, j['data']['after']);
-      markFetched(source);
-      return posts.length;
-    } catch (_) {
-      // Fallback for r/SUB feeds to Redlib / RSS when direct JSON is refused (logged-out only).
-      if (!RedditWebSession.i.signedIn && source.startsWith('r/')) {
-        final parts = source.split('|');
-        final sub = parts[0].substring(2);
-        final sort = (parts.length > 1 ? parts[1] : 'hot').split(':')[0];
-        final pg = await Redlib.subPage(sub, fromStart ? null : after, browserUserAgent, sort: sort == 'best' ? 'hot' : sort);
-        final posts = pg.rows.map((d) => Post.fromJson(d)).whereType<Post>().toList();
-        if (fromStart && posts.isNotEmpty) await Db.clearSource(source);
-        await Db.savePosts(source, posts);
-        if (fromStart || !done) await Db.setCursor(source, pg.after);
-        markFetched(source);
-        return posts.length;
-      }
-      rethrow;
+      },
+      after: fromStart ? null : after,
+      limit: AdaptiveLoop.i.tuned.pageSize,
+      includeOver18: !hideAdult.value,
+      cancel: cancel,
+    );
+
+    final page = await selector.fetchPage(req);
+    lastRouteWasArchive.value = page.isFallbackArchive;
+    lastRouteId.value = page.routeId;
+
+    final clean = dedupePostsById(page.posts);
+    if (fromStart && clean.isNotEmpty) {
+      // Replace stale cached/archive rows so old posts don't linger when live works.
+      await Db.clearSource(source);
     }
+    if (clean.isNotEmpty) {
+      await Db.savePosts(source, clean);
+    }
+    if (fromStart || !done) {
+      await Db.setCursor(source, page.after);
+    }
+    markFetched(source);
+    return clean.length;
   }
 }
