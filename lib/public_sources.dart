@@ -185,7 +185,7 @@ class _MirrorCooldown {
     return u != null && DateTime.now().isBefore(u);
   }
 
-  static void fail(String base) => _until[base] = DateTime.now().add(LiveGate.pause);
+  static void fail(String base) => _until[base] = DateTime.now().add(const Duration(minutes: 5));
   static void ok(String base) => _until.remove(base);
   static void clear() => _until.clear();
 }
@@ -233,7 +233,12 @@ Future<http.Response> _get(
 void _check(http.Response r, Uri u) {
   if (r.statusCode == 200) return;
   final d = 'HTTP ${r.statusCode} from $u\n${_snip(r.body)}';
-  if (r.statusCode == 429) throw PublicFail('rate-limited (HTTP 429)', d);
+  if (r.statusCode == 429) {
+    final ra = int.tryParse((r.headers['retry-after'] ?? '').trim());
+    final waitSec = (ra != null && ra > 0) ? ra.clamp(30, 300) : 120;
+    RedditRss.backoff(Duration(seconds: waitSec));
+    throw PublicFail('rate-limited (HTTP 429)', '$d (Retry-After ${waitSec}s)');
+  }
   throw PublicFail('unavailable (HTTP ${r.statusCode})', d);
 }
 
@@ -288,6 +293,16 @@ class RedditRss {
     _blockedUntil = null;
     _cache.clear();
   }
+
+  /// Apply a rate-limit backoff (respecting Retry-After from HTTP 429).
+  static void backoff(Duration wait) {
+    final until = DateTime.now().add(wait);
+    if (_blockedUntil == null || until.isAfter(_blockedUntil!)) {
+      _blockedUntil = until;
+    }
+  }
+
+  static bool get isBackedOff => _blockedUntil != null && DateTime.now().isBefore(_blockedUntil!);
 
   /// Seconds from a Retry-After header (delta form only), clamped to 1..30, default 5.
   static int retryAfter(String? h) => (int.tryParse((h ?? '').trim()) ?? 5).clamp(1, 30);

@@ -5,6 +5,7 @@ import 'player.dart';
 import 'clean.dart';
 import 'clean_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'glass.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'archive.dart';
@@ -602,6 +603,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                     actions: [
+                      TextButton(
+                        key: const Key('copy-diagnostics-btn'),
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(text: AdaptiveLoop.i.formatDiagnosticsReport()));
+                          if (ctx.mounted) {
+                            ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('Diagnostics copied')));
+                          }
+                        },
+                        child: const Text('Copy diagnostics'),
+                      ),
                       TextButton(
                         onPressed: () async {
                           await AdaptiveLoop.i.reset();

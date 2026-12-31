@@ -9,6 +9,7 @@ import '../web_session.dart';
 import 'http_client.dart';
 import 'local_archive.dart';
 import 'route_selector.dart';
+import 'webview_fetcher.dart';
 
 List<Post> _postsFromListing(Map<String, dynamic> j) {
   final data = j['data'];
@@ -85,6 +86,39 @@ class SignedInWwwRoute extends RedditRoute {
     return RedditPageResult(
       posts: _postsFromListing(j),
       after: _afterFromListing(j),
+      routeId: id,
+    );
+  }
+}
+
+/// 2b. Pooled hidden Android WebView route (real Chromium engine + shared sign-in cookies).
+/// Runs same-origin fetch() for .json inside www.reddit.com, falling back to `<shreddit-post>` HTML.
+class WebViewRedditRoute extends RedditRoute {
+  @override
+  String get id => 'webview_reddit';
+  @override
+  String get label => 'Reddit WebView';
+
+  @override
+  bool canHandle(FeedRequest req) => true;
+
+  @override
+  Future<RedditPageResult> fetchPage(FeedRequest req) async {
+    final q = <String, String>{
+      'limit': '${req.limit}',
+      if (req.after != null && req.after!.isNotEmpty) 'after': req.after!,
+      if (req.includeOver18) 'include_over_18': 'on',
+      ...req.query,
+    };
+    final author = req.source.startsWith('u/') ? req.source.split('|')[0].substring(2) : null;
+    final res = await WebViewFetcher.i.fetchListing(
+      path: req.path,
+      query: q,
+      fallbackAuthor: author,
+    );
+    return RedditPageResult(
+      posts: res.posts,
+      after: res.after,
       routeId: id,
     );
   }
@@ -302,6 +336,7 @@ class ArchiveFallbackRoute extends RedditRoute {
 RouteSelector buildDefaultRouteSelector() => RouteSelector([
       SignedInOAuthRoute(),
       SignedInWwwRoute(),
+      WebViewRedditRoute(),
       LegacyOAuthRoute(),
       GuestOAuthRoute(),
       RedlibRoute(),

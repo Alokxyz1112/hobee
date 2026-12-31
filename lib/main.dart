@@ -53,6 +53,7 @@ Future<void> _main() async {
   await _safe('filters', loadFilterPrefs);
   await _safe('archive', ArchiveConfig.load);
   await _safe('redlib', RedlibConfig.load);
+  unawaited(RedlibConfig.refreshInstances(force: true).then((_) {}, onError: (_) {}));
   await _safe('recents', Recents.load);
   await _safe('deepHistory', () async => DeepHistory.load());
   await _safe('subHistory', SubHistory.load);

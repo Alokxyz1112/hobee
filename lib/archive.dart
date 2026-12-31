@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
+import 'backend/adaptive_loop.dart';
+import 'backend/webview_fetcher.dart';
 import 'auth.dart';
 import 'db.dart';
 import 'error_text.dart';
@@ -14,7 +16,7 @@ import 'models.dart';
 import 'public_sources.dart';
 import 'web_session.dart';
 
-const appVersion = '1.7.3';
+const appVersion = '1.7.4';
 const _ua = 'android:com.alok.hobee:v$appVersion (gallery app)';
 
 /// Archive providers. Order + enabled state are user-configurable in Settings.
@@ -100,14 +102,21 @@ class ArchiveHealth {
 /// Home, subreddit, search and profile screens reload immediately from live Reddit.
 final liveRefreshNonce = ValueNotifier<int>(0);
 
-/// Resets every live and archive cooldown ("Try live again" / Settings / sign-in).
-void resetAllLiveGates() {
+/// Clears every route cooldown, Redlib "failed recently" list, WebView cache, and adaptive failure penalty.
+void clearAllRouteCooldowns() {
   LiveGate.reset();
   Redlib.clearCooldown();
   RedditRss.clearCooldown();
   GuestReddit.reset();
   ArchiveHealth.reset();
   Api.selector.resetCooldowns();
+  WebViewFetcher.i.clearCache();
+  AdaptiveLoop.i.clearPenalties();
+}
+
+/// Resets every live and archive cooldown ("Try live again" / Settings / sign-in) and triggers live reload.
+void resetAllLiveGates() {
+  clearAllRouteCooldowns();
   // Hide any stale live-blocked banner immediately before reloading.
   if (archiveStatus.value.any(isLiveBlockedStatus)) {
     archiveStatus.value = archiveStatus.value.where((s) => !isLiveBlockedStatus(s)).toList();
@@ -561,10 +570,10 @@ class Archive {
     String? next;
     String srcTag = 'reddit';
 
-    // 1a) Signed-in web session (preferred when signed in; falls back gracefully on error)
+    // 1a) Signed-in OAuth (oauth.reddit.com with Bearer token_v2 + auto-refresh on 401/403)
     if (RedditWebSession.i.signedIn) {
       try {
-        final j = await RedditWebSession.i.getJson(
+        final j = await RedditWebSession.i.getOAuthJson(
           '/user/$name/submitted',
           query: {'limit': '100', 'sort': 'new', 'after': ?pageAfter},
           includeOver18: includeOver18,
@@ -575,28 +584,28 @@ class Archive {
           next = data['after'] as String?;
           srcTag = 'reddit';
           final u = RedditWebSession.i.username;
-          statuses.add(ProviderStatus(null, name: u != null ? 'Reddit (u/$u)' : 'Reddit (signed in)', count: rows.length));
+          statuses.add(ProviderStatus(null, name: u != null ? 'Reddit OAuth (u/$u)' : 'Reddit OAuth', count: rows.length));
         }
       } catch (e) {
-        statuses.add(ProviderStatus(null, name: 'Reddit session', error: 'session fallback', detail: '$e'));
+        statuses.add(ProviderStatus(null, name: 'Reddit OAuth', error: 'unavailable', detail: '$e'));
       }
-      // 1b) Signed-in old.reddit.com HTML fallback if JSON was blocked
+      // 1b) Signed-in normal www.reddit.com JSON fallback (never old.reddit.com)
       if (rows == null) {
         try {
-          final html = await RedditWebSession.i.getOldRedditHtml(
-            '/user/$name/submitted/',
-            query: {'sort': 'new', 'after': ?pageAfter},
+          final j = await RedditWebSession.i.getWwwJson(
+            '/user/$name/submitted',
+            query: {'limit': '100', 'sort': 'new', 'after': ?pageAfter},
             includeOver18: includeOver18,
           );
-          final pg = OldRedditHtml.parse(html, name);
-          if (pg.rows.isNotEmpty) {
-            rows = pg.rows;
-            next = pg.after;
-            srcTag = 'oldReddit';
-            statuses.add(ProviderStatus(null, name: 'Old Reddit (signed in)', count: rows.length));
+          final data = j['data'] as Map?;
+          if (data != null && data['children'] is List) {
+            rows = [for (final c in (data['children'] as List)) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+            next = data['after'] as String?;
+            srcTag = 'reddit';
+            statuses.add(ProviderStatus(null, name: 'www.reddit.com (signed in)', count: rows.length));
           }
         } catch (e) {
-          statuses.add(ProviderStatus(null, name: 'Old Reddit', error: 'unavailable', detail: '$e'));
+          statuses.add(ProviderStatus(null, name: 'www.reddit.com (signed in)', error: 'unavailable', detail: '$e'));
         }
       }
     } else if (Auth.i.loggedIn) {
@@ -616,6 +625,25 @@ class Archive {
         detail: 'Skipped. Reddit refused live requests; Hobee asks again after ${shortTime(LiveGate.until ?? DateTime.now())}.',
       ));
       return (<String>{}, statuses, false);
+    }
+
+    if (rows == null) {
+      // 1c) Hidden Android WebView fetcher (same-origin www.reddit.com fetch + shreddit-post HTML)
+      try {
+        final wvRes = await WebViewFetcher.i.fetchListing(
+          path: '/user/$name/submitted',
+          query: {'limit': '100', 'sort': 'new', if (includeOver18) 'include_over_18': 'on', 'after': ?pageAfter},
+          fallbackAuthor: name,
+        );
+        if (wvRes.posts.isNotEmpty) {
+          rows = [for (final p in wvRes.posts) p.raw];
+          next = wvRes.after;
+          srcTag = 'reddit';
+          statuses.add(ProviderStatus(null, name: 'Reddit WebView', count: rows.length));
+        }
+      } catch (e) {
+        statuses.add(ProviderStatus(null, name: 'Reddit WebView', error: 'unavailable', detail: '$e'));
+      }
     }
 
     if (rows == null) {

@@ -27,11 +27,20 @@ class RouteTelemetry {
   /// Bandit-style composite score (higher = tried earlier).
   /// Rewards high success rate, low latency, and rich media yield, with a tiny
   /// exploration bonus for routes with very few samples.
-  double score() {
+  double score([DateTime? at]) {
     final latencyScore = (1500.0 / (ewmaLatencyMs.clamp(150.0, 15000.0) + 500.0)).clamp(0.0, 1.0);
     final yieldScore = (ewmaMediaPerPage / 50.0).clamp(0.0, 1.0);
+    // Minimum exploration floor + time-decay recovery so primary routes (OAuth, WebView)
+    // can never be permanently buried after a temporary burst of failures.
+    final isPrimary = routeId == 'signed_in_oauth' || routeId == 'webview_reddit' || routeId == 'guest_oauth';
+    final effectiveSuccess = isPrimary ? ewmaSuccess.clamp(0.25, 1.0) : ewmaSuccess.clamp(0.10, 1.0);
     final exploreBonus = attempts < 3 ? 0.08 : 0.0;
-    return (ewmaSuccess * 0.65) + (latencyScore * 0.25) + (yieldScore * 0.10) + exploreBonus;
+    var decayBonus = 0.0;
+    if (at != null && lastUpdated != null && lastError != null) {
+      final mins = at.difference(lastUpdated!).inMinutes;
+      if (mins >= 3) decayBonus = (mins * 0.04).clamp(0.0, 0.35);
+    }
+    return (effectiveSuccess * 0.65) + (latencyScore * 0.25) + (yieldScore * 0.10) + exploreBonus + decayBonus;
   }
 
   Map<String, dynamic> toJson() => {
@@ -180,8 +189,9 @@ class AdaptiveLoop extends ChangeNotifier {
       final tb = _routes[b.$1];
       // Routes with no samples keep their default priority order relative to each other.
       if (ta == null && tb == null) return a.$2.compareTo(b.$2);
-      final sa = ta?.score() ?? 0.85;
-      final sb = tb?.score() ?? 0.85;
+      final tNow = now();
+      final sa = ta?.score(tNow) ?? 0.85;
+      final sb = tb?.score(tNow) ?? 0.85;
       final cmp = sb.compareTo(sa);
       return cmp != 0 ? cmp : a.$2.compareTo(b.$2);
     });
@@ -237,6 +247,38 @@ class AdaptiveLoop extends ChangeNotifier {
       requestTimeout: Duration(seconds: timeoutSec),
       preferHighQualityMedia: hq,
     );
+  }
+
+  /// Clear failure penalties on "Try live again" or pull-to-refresh so OAuth and WebView
+  /// immediately get a fresh shot without losing measured speed baselines.
+  void clearPenalties() {
+    for (final t in _routes.values) {
+      if (t.ewmaSuccess < 0.75) t.ewmaSuccess = 0.75;
+      t.lastError = null;
+    }
+    notifyListeners();
+    _persist();
+  }
+
+  /// Plain-text diagnostics report for "Copy diagnostics" in Settings.
+  String formatDiagnosticsReport() {
+    final buf = StringBuffer();
+    buf.writeln('Hobee Backend Diagnostics (${now().toIso8601String()})');
+    buf.writeln('Auto-tuned: page=${_tuned.pageSize}, prefetch=${_tuned.prefetchDistancePx.round()}px, timeout=${_tuned.requestTimeout.inSeconds}s');
+    final list = allTelemetry;
+    if (list.isEmpty) {
+      buf.writeln('No route attempts recorded yet.');
+    } else {
+      for (final t in list) {
+        buf.writeln(
+          '- ${t.routeId}: score=${t.score(now()).toStringAsFixed(2)}, '
+          'ok=${(t.ewmaSuccess * 100).round()}% (${t.successes}/${t.attempts}), '
+          'latency=${t.ewmaLatencyMs.round()}ms, media/pg=${t.ewmaMediaPerPage.toStringAsFixed(1)}'
+          '${t.lastError != null ? ', lastError=${t.lastError}' : ''}',
+        );
+      }
+    }
+    return buf.toString().trim();
   }
 
   Future<void> reset() async {

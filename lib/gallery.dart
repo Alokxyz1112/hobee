@@ -267,6 +267,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   Future<void> _refreshTop() async {
+    clearAllRouteCooldowns();
     final src = effectiveSource();
     if (mounted) setState(() { loading = true; error = null; });
     try {

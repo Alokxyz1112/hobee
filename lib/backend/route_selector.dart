@@ -181,6 +181,6 @@ class RouteSelector {
       }
     }
 
-    throw Exception(errors.isNotEmpty ? errors.first : 'All routes failed for ${req.source}');
+    throw Exception(errors.isNotEmpty ? errors.join('\n') : 'All routes failed for ${req.source}');
   }
 }

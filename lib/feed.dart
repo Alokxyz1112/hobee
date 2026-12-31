@@ -184,6 +184,7 @@ class _FeedScreenState extends State<FeedScreen> {
   }
 
   Future<void> _refresh() async {
+    clearAllRouteCooldowns();
     final src = effectiveSource();
     if (mounted) setState(() { loading = true; error = null; });
     try {

@@ -46,7 +46,9 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -54,6 +56,13 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pendingFolderResult: MethodChannel.Result? = null
+    private data class WebFetchTask(val jsonUrl: String, val pageUrl: String, val ua: String, val timeoutMs: Long, val result: MethodChannel.Result)
+    private val webFetchQueue = ArrayDeque<WebFetchTask>()
+    private var webFetchBusy = false
+    private var pooledWebView: WebView? = null
+    private var pooledWarmed = false
+    private val webFetchSeq = AtomicInteger(1)
+    private var activeFetchCallback: ((Int, Int, String, String) -> Unit)? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -164,6 +173,17 @@ class MainActivity : FlutterActivity() {
                     val ua = call.argument<String>("userAgent") ?: ""
                     val initialUrl = call.argument<String>("initialUrl") ?: "https://www.reddit.com/login/"
                     openRedditLoginDialog(ua, initialUrl, result)
+                }
+                "webViewFetch" -> {
+                    val jsonUrl = call.argument<String>("jsonUrl") ?: ""
+                    val pageUrl = call.argument<String>("pageUrl") ?: ""
+                    val ua = call.argument<String>("userAgent") ?: ""
+                    val timeoutMs = (call.argument<Int>("timeoutMs") ?: 18000).toLong()
+                    if (jsonUrl.isEmpty() && pageUrl.isEmpty()) {
+                        result.success(mapOf("status" to 400, "kind" to "error", "body" to "Missing URL"))
+                        return@setMethodCallHandler
+                    }
+                    enqueueWebViewFetch(WebFetchTask(jsonUrl, pageUrl, ua, timeoutMs, result))
                 }
                 "solveBotCheck" -> {
                     val origin = call.argument<String>("origin") ?: ""
@@ -710,6 +730,147 @@ class MainActivity : FlutterActivity() {
                     handler.postDelayed(pollRunnable, 1200)
                 }
             }
+        }
+    }
+
+    /** Serialized queue for pooled hidden WebView Reddit fetches (avoids concurrent 429s). */
+    private fun enqueueWebViewFetch(task: WebFetchTask) {
+        runOnUiThread {
+            webFetchQueue.addLast(task)
+            if (!webFetchBusy) drainWebViewFetchQueue()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun getOrCreatePooledWebView(cleanUa: String): WebView {
+        val existing = pooledWebView
+        if (existing != null) {
+            existing.settings.userAgentString = cleanUa
+            return existing
+        }
+        val wv = WebView(applicationContext)
+        wv.visibility = View.GONE
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = cleanUa
+        }
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(wv, true)
+        wv.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun onFetchResult(reqId: Int, status: Int, kind: String, body: String) {
+                runOnUiThread {
+                    activeFetchCallback?.invoke(reqId, status, kind, body)
+                }
+            }
+        }, "HobeeFetchBridge")
+        pooledWebView = wv
+        pooledWarmed = false
+        return wv
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun drainWebViewFetchQueue() {
+        val task = webFetchQueue.pollFirst()
+        if (task == null) {
+            webFetchBusy = false
+            return
+        }
+        webFetchBusy = true
+        val handler = Handler(Looper.getMainLooper())
+        val done = AtomicBoolean(false)
+        val reqId = webFetchSeq.getAndIncrement()
+        val cleanUa = sanitizeMobileChromeUa(task.ua)
+        val wv = getOrCreatePooledWebView(cleanUa)
+        val navHeaders = mapOf("X-Requested-With" to "")
+
+        fun complete(status: Int, kind: String, body: String) {
+            if (!done.compareAndSet(false, true)) return
+            activeFetchCallback = null
+            handler.removeCallbacksAndMessages(wv)
+            task.result.success(mapOf("status" to status, "kind" to kind, "body" to body))
+            handler.post { drainWebViewFetchQueue() }
+        }
+
+        val timeoutRunnable = Runnable {
+            complete(504, "error", "WebView fetch timed out")
+        }
+        handler.postDelayed(timeoutRunnable, task.timeoutMs.coerceIn(5000L, 35000L))
+
+        fun loadShredditFallback() {
+            if (done.get()) return
+            if (task.pageUrl.isEmpty()) {
+                complete(403, "error", "JSON blocked and no pageUrl provided")
+                return
+            }
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (done.get()) return
+                    handler.postDelayed({
+                        if (done.get()) return@postDelayed
+                        wv.evaluateJavascript(
+                            "(function(){try{" +
+                            "var els=document.querySelectorAll('shreddit-post');" +
+                            "var out='';for(var i=0;i<els.length;i++){out+=els[i].outerHTML+'\n';}" +
+                            "HobeeFetchBridge.onFetchResult(" + reqId + ",out.length>0?200:403,'shreddit_html',out);" +
+                            "}catch(e){HobeeFetchBridge.onFetchResult(" + reqId + ",500,'error',String(e));}})();",
+                            null
+                        )
+                    }, 900)
+                }
+            }
+            wv.loadUrl(task.pageUrl, navHeaders)
+        }
+
+        fun runSameOriginJsonFetch() {
+            if (done.get()) return
+            if (task.jsonUrl.isEmpty()) {
+                loadShredditFallback()
+                return
+            }
+            val escapedUrl = JSONObject.quote(task.jsonUrl)
+            wv.evaluateJavascript(
+                "(function(){fetch(" + escapedUrl + ",{credentials:'include',headers:{'Accept':'application/json'}})" +
+                ".then(function(r){return r.text().then(function(t){HobeeFetchBridge.onFetchResult(" + reqId + ",r.status,'json',t);});})" +
+                ".catch(function(e){HobeeFetchBridge.onFetchResult(" + reqId + ",0,'error',String(e));});})();",
+                null
+            )
+        }
+
+        activeFetchCallback = { cbId, status, kind, body ->
+            if (cbId == reqId && !done.get()) {
+                val trimmed = body.trimStart()
+                if (kind == "json" && status == 200 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+                    complete(200, "json", body)
+                } else if (kind == "shreddit_html" && status == 200 && body.isNotEmpty()) {
+                    complete(200, "shreddit_html", body)
+                } else if (kind == "json" && task.pageUrl.isNotEmpty()) {
+                    // Same-origin JSON was blocked; fall back to rendering normal www.reddit.com shreddit HTML.
+                    loadShredditFallback()
+                } else {
+                    complete(if (status > 0) status else 500, "error", "WebView HTTP " + status)
+                }
+            }
+        }
+
+        if (pooledWarmed && (wv.url ?: "").startsWith("https://www.reddit.com")) {
+            runSameOriginJsonFetch()
+        } else {
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (done.get()) return
+                    if (url != null && url.startsWith("https://www.reddit.com")) {
+                        pooledWarmed = true
+                        runSameOriginJsonFetch()
+                    }
+                }
+            }
+            wv.loadUrl("https://www.reddit.com/", navHeaders)
         }
     }
 

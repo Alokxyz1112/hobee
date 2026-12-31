@@ -247,6 +247,23 @@ class RedditWebSession extends ChangeNotifier {
       var newSess = extractSetCookie(setCookie, 'reddit_session');
 
       if (newTok == null || newTok.isEmpty) {
+        // Try Reddit's shreddit token endpoint first, then graphql fallback
+        try {
+          final rt = await client.post(
+            Uri.https('www.reddit.com', '/svc/shreddit/token'),
+            headers: {
+              'User-Agent': browserUserAgent,
+              'Cookie': 'reddit_session=${newSess ?? sess}',
+              'Accept': 'application/json',
+            },
+          ).timeout(const Duration(seconds: 10));
+          final scT = rt.headers['set-cookie'];
+          newTok = extractSetCookie(scT, 'token_v2') ?? newTok;
+          newSess = extractSetCookie(scT, 'reddit_session') ?? newSess;
+        } catch (_) {}
+      }
+
+      if (newTok == null || newTok.isEmpty) {
         final r2 = await client.post(
           Uri.https('www.reddit.com', '/svc/shreddit/graphql'),
           headers: {
@@ -342,19 +359,19 @@ class RedditWebSession extends ChangeNotifier {
         Uri.https('oauth.reddit.com', normPath, q),
         headers: {
           'Authorization': 'Bearer $_tokenV2',
-          'User-Agent': 'android:com.alok.hobee:v1.7.3 (by /u/hobee_app)',
+          'User-Agent': 'android:com.alok.hobee:v1.7.4 (by /u/hobee_app)',
           'Accept': 'application/json',
           if (includeOver18) 'Cookie': 'over18=1',
         },
       ).timeout(timeout);
-      if (r.statusCode == 401 && _redditSession != null && _redditSession!.isNotEmpty) {
+      if ((r.statusCode == 401 || r.statusCode == 403) && _redditSession != null && _redditSession!.isNotEmpty) {
         await refreshToken();
         if (_tokenV2 != null && _tokenV2!.isNotEmpty) {
           final r2 = await client.get(
             Uri.https('oauth.reddit.com', normPath, q),
             headers: {
               'Authorization': 'Bearer $_tokenV2',
-              'User-Agent': 'android:com.alok.hobee:v1.7.3 (by /u/hobee_app)',
+              'User-Agent': 'android:com.alok.hobee:v1.7.4 (by /u/hobee_app)',
               'Accept': 'application/json',
               if (includeOver18) 'Cookie': 'over18=1',
             },
