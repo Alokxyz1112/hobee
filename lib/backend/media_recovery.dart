@@ -5,7 +5,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../archive.dart';
 import '../models.dart';
 import 'adaptive_loop.dart';
+import 'arctic_shift.dart';
 import 'http_client.dart';
+import 'independent_archives.dart';
 import 'local_archive.dart';
 import 'reddit_urls.dart';
 
@@ -238,6 +240,7 @@ class MediaRecovery {
       if (!skipPullPush) 'pullpush',
       if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) 'arctic_shift',
       'wayback',
+      'archive_today',
     ];
     final ordered = AdaptiveLoop.i.rankRecoverySources(host, defaultOrder);
     if (ordered.isEmpty) return null;
@@ -262,7 +265,18 @@ class MediaRecovery {
           case 'arctic_shift':
             hit = await _tryArcticShiftPost(post.id, cancel: raceCancel);
           case 'wayback':
-            hit = await _tryWaybackPost(post, cancel: raceCancel);
+            hit = await IndependentArchives.i.recoverPostViaWayback(post);
+          case 'archive_today':
+            final canon = normalizeRedditUrl(post.permalink.isNotEmpty ? post.permalink : '/comments/${post.id}/');
+            final snap = await IndependentArchives.i.archiveTodaySnapshot(canon);
+            if (snap != null) {
+              final merged = Map<String, dynamic>.from(post.raw)
+                ..['url'] = snap
+                ..['removed_by_category'] = null
+                ..['_hobee_recovered'] = true
+                ..['_hobee_recovered_from'] = 'archive_today';
+              hit = Post.fromJson(merged);
+            }
         }
         AdaptiveLoop.i.recordRecovery(host, src, hit != null);
         if (hit != null && !completer.isCompleted) {
@@ -304,7 +318,7 @@ class MediaRecovery {
     final tasks = <Future<Map<String, dynamic>?>>[
       if (customHost.isNotEmpty) _tryPullPushLikeComment(customHost, id, via: 'custom_archive', cancel: cancel),
       _tryPullPushLikeComment('api.pullpush.io', id, via: 'pullpush', cancel: cancel),
-      if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) _tryArcticShiftComment(id, cancel: cancel),
+      if (!ArcticShiftClient.i.isDown && !ArchiveHealth.isDown(ArchiveProvider.arcticShift)) _tryArcticShiftComment(id, cancel: cancel),
     ];
     final results = await Future.wait(tasks);
     final winner = results.whereType<Map<String, dynamic>>().firstOrNull;
@@ -363,15 +377,23 @@ class MediaRecovery {
   }) async {
     final cleanIds = [for (final id in ids) id.replaceFirst(RegExp(r'^t3_'), '').trim()].where((s) => s.isNotEmpty).toList();
     if (cleanIds.isEmpty) return const {};
+    final isPullPush = host == 'api.pullpush.io';
+    if (isPullPush && ArchiveHealth.isDown(ArchiveProvider.pullpush)) return const {};
     try {
       final r = await HobeeHttp.i.get(
         Uri.https(host, '/reddit/search/submission/', {'ids': cleanIds.join(',')}),
         headers: {'User-Agent': HobeeHttp.defaultBrowserUa, 'Accept': 'application/json'},
-        timeout: const Duration(seconds: 30),
-        maxRetries: 1,
+        timeout: const Duration(seconds: 8),
+        maxRetries: 0,
         cancel: cancel,
       );
-      if (r.statusCode != 200) return const {};
+      if (r.statusCode != 200) {
+        if (isPullPush && (r.statusCode == 403 || r.statusCode >= 500)) {
+          ArchiveHealth.markDown(ArchiveProvider.pullpush, 'HTTP ${r.statusCode}');
+        }
+        return const {};
+      }
+      if (isPullPush) ArchiveHealth.markUp(ArchiveProvider.pullpush);
       final j = jsonDecode(r.body);
       final data = j is Map ? j['data'] : null;
       if (data is! List) return const {};
@@ -390,7 +412,8 @@ class MediaRecovery {
         }
       }
       return out;
-    } catch (_) {
+    } catch (e) {
+      if (isPullPush) ArchiveHealth.markDown(ArchiveProvider.pullpush, '$e');
       return const {};
     }
   }
@@ -472,29 +495,6 @@ class MediaRecovery {
   }
 
   /// Checks Wayback Machine for raw id_ snapshots of both the media URLs and the post permalink.
-  Future<Post?> _tryWaybackPost(Post post, {CancelToken? cancel}) async {
-    final targets = <String>[
-      for (final m in post.media) ...[
-        if (m.url.startsWith('http')) m.url,
-        if (m.preview != null && m.preview!.startsWith('http')) m.preview!,
-      ],
-      if (post.permalink.isNotEmpty) normalizeRedditUrl(post.permalink),
-    ];
-    for (final target in targets.toSet()) {
-      cancel?.throwIfCancelled();
-      final snap = await waybackRawSnapshot(target, cancel: cancel);
-      if (snap != null) {
-        final raw = Map<String, dynamic>.from(post.raw)
-          ..remove('removed_by_category')
-          ..remove('removed');
-        raw['url'] = snap;
-        raw['url_overridden_by_dest'] = snap;
-        final rebuilt = Post.fromJson(raw);
-        if (rebuilt != null) return rebuilt;
-      }
-    }
-    return null;
-  }
 
   /// Query archive.org availability API and return the raw id_ snapshot URL if available.
   static Future<String?> waybackRawSnapshot(String targetUrl, {CancelToken? cancel}) async {

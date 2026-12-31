@@ -359,7 +359,7 @@ class RedditWebSession extends ChangeNotifier {
         Uri.https('oauth.reddit.com', normPath, q),
         headers: {
           'Authorization': 'Bearer $_tokenV2',
-          'User-Agent': 'android:com.alok.hobee:v1.7.4 (by /u/hobee_app)',
+          'User-Agent': 'android:com.alok.hobee:v1.7.5 (by /u/hobee_app)',
           'Accept': 'application/json',
           if (includeOver18) 'Cookie': 'over18=1',
         },
@@ -371,7 +371,7 @@ class RedditWebSession extends ChangeNotifier {
             Uri.https('oauth.reddit.com', normPath, q),
             headers: {
               'Authorization': 'Bearer $_tokenV2',
-              'User-Agent': 'android:com.alok.hobee:v1.7.4 (by /u/hobee_app)',
+              'User-Agent': 'android:com.alok.hobee:v1.7.5 (by /u/hobee_app)',
               'Accept': 'application/json',
               if (includeOver18) 'Cookie': 'over18=1',
             },

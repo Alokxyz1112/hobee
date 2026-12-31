@@ -10,6 +10,8 @@ import 'glass.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'archive.dart';
 import 'backend/adaptive_loop.dart';
+import 'backend/arctic_shift.dart';
+import 'backend/user_oauth.dart';
 import 'backend/local_archive.dart';
 import 'backend/media_recovery.dart';
 import 'download.dart';
@@ -559,6 +561,126 @@ class _SettingsScreenState extends State<SettingsScreen> {
               if (v != null) await LocalArchive.setCustomArchiveHost(v);
             },
           ),
+        ),
+        ValueListenableBuilder(
+          valueListenable: ArcticShiftClient.host,
+          builder: (_, asHost, _) => ValueListenableBuilder(
+            valueListenable: ArcticShiftClient.status,
+            builder: (_, asStatus, _) => ListTile(
+              key: const Key('arctic-shift-host-tile'),
+              leading: const Icon(Icons.archive_outlined),
+              title: const Text('Arctic Shift API host'),
+              subtitle: Text('$asHost (${asStatus.name}: ${ArcticShiftClient.lastStatusDetail.value})'),
+              trailing: TextButton(
+                onPressed: () async {
+                  final ok = await ArcticShiftClient.i.checkHealth();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(ok ? 'Arctic Shift is back online' : 'Arctic Shift still down: ${ArcticShiftClient.lastStatusDetail.value}')),
+                    );
+                  }
+                },
+                child: const Text('Check'),
+              ),
+              onTap: () async {
+                final c = TextEditingController(text: asHost);
+                final v = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Arctic Shift API host'),
+                    content: TextField(
+                      controller: c,
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                        labelText: 'Base URL (leave blank for default)',
+                        hintText: ArcticShiftClient.defaultHost,
+                      ),
+                    ),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                      FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
+                    ],
+                  ),
+                );
+                c.dispose();
+                if (v != null) await ArcticShiftClient.i.setHost(v);
+              },
+            ),
+          ),
+        ),
+        ExpansionTile(
+          key: const Key('advanced-api-expansion'),
+          leading: const Icon(Icons.tune_outlined),
+          title: const Text('Advanced'),
+          subtitle: const Text('Optional personal Reddit API app'),
+          children: [
+            ValueListenableBuilder(
+              valueListenable: UserAppOAuth.clientId,
+              builder: (_, cid, _) => ListTile(
+                key: const Key('user-reddit-app-tile'),
+                leading: const Icon(Icons.key_outlined),
+                title: const Text('Use my own Reddit API app (optional)'),
+                subtitle: Text(
+                  cid.isEmpty
+                      ? 'Not set. Create a free "installed app" at reddit.com/prefs/apps with redirect URI ${UserAppOAuth.redirectUri}.'
+                      : 'Configured (installed app): ${cid.length > 6 ? '${cid.substring(0, 6)}...' : cid}',
+                ),
+                onTap: () async {
+                  final c = TextEditingController(text: cid);
+                  final v = await showDialog<String>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('Use my own Reddit API app'),
+                      content: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Create a free "installed app" at reddit.com/prefs/apps, set the redirect URI below, then paste your Client ID here. Hobee uses it first on oauth.reddit.com.',
+                            style: TextStyle(fontSize: 12.5),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              const Expanded(
+                                child: SelectableText(
+                                  'Redirect URI: ${UserAppOAuth.redirectUri}',
+                                  style: TextStyle(fontFamily: 'monospace', fontSize: 12),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  Clipboard.setData(const ClipboardData(text: UserAppOAuth.redirectUri));
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                    const SnackBar(content: Text('Redirect URI copied')),
+                                  );
+                                },
+                                child: const Text('Copy'),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          TextField(
+                            controller: c,
+                            decoration: const InputDecoration(
+                              border: OutlineInputBorder(),
+                              labelText: 'Reddit Client ID (leave blank to disable)',
+                            ),
+                          ),
+                        ],
+                      ),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+                        FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
+                      ],
+                    ),
+                  );
+                  c.dispose();
+                  if (v != null) await UserAppOAuth.i.setClientId(v);
+                },
+              ),
+            ),
+          ],
         ),
         ListTile(
           key: const Key('backend-diagnostics-tile'),

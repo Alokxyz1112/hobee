@@ -8,6 +8,7 @@ import 'backend/http_client.dart';
 import 'backend/media_recovery.dart';
 import 'backend/reddit_routes.dart';
 import 'backend/route_selector.dart';
+import 'backend/user_oauth.dart';
 import 'db.dart';
 import 'filters.dart';
 import 'guest_reddit.dart';
@@ -56,6 +57,14 @@ class Api {
   static Future<Map<String, dynamic>> get(String path, [Map<String, String>? q]) async {
     final includeOver18 = !hideAdult.value;
     Object? lastErr;
+
+    if (UserAppOAuth.i.isConfigured) {
+      try {
+        return await UserAppOAuth.i.getJson(path, query: q, includeOver18: includeOver18);
+      } catch (e) {
+        lastErr = e;
+      }
+    }
 
     if (RedditWebSession.i.signedIn) {
       try {

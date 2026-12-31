@@ -336,9 +336,11 @@ class LiveBlockedNote extends StatelessWidget {
               Icon(Icons.inventory_2_outlined, size: 18, color: cs.onSurfaceVariant),
               const SizedBox(width: 10),
               Expanded(child: Text(
-                RedditWebSession.i.signedIn && detail != null && detail!.isNotEmpty
-                    ? 'Live Reddit failed (${detail!}). Showing archive posts for now.'
-                    : text,
+                newest == null
+                    ? 'Live Reddit and public archives are temporarily unavailable. Use Copy diagnostics in Settings for details.'
+                    : (RedditWebSession.i.signedIn
+                        ? 'Live Reddit is temporarily unavailable; showing archive posts. Use Copy diagnostics in Settings for details.'
+                        : text),
                 style: TextStyle(fontSize: 12.5, height: 1.35, color: cs.onSurfaceVariant),
               )),
             ]),

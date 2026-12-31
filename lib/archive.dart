@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
 import 'backend/adaptive_loop.dart';
+import 'backend/arctic_shift.dart';
+import 'backend/user_oauth.dart';
 import 'backend/webview_fetcher.dart';
 import 'auth.dart';
 import 'db.dart';
@@ -16,7 +18,7 @@ import 'models.dart';
 import 'public_sources.dart';
 import 'web_session.dart';
 
-const appVersion = '1.7.4';
+const appVersion = '1.7.5';
 const _ua = 'android:com.alok.hobee:v$appVersion (gallery app)';
 
 /// Archive providers. Order + enabled state are user-configurable in Settings.
@@ -53,7 +55,7 @@ class ArchiveHealth {
   static void markDown(ArchiveProvider p, String why, {bool scheduleRecheck = true}) {
     _downUntil[p] = now().add(cooldown);
     _reasons[p] = why;
-    if (scheduleRecheck && p == ArchiveProvider.arcticShift) {
+    if (scheduleRecheck) {
       _recheckTimers[p]?.cancel();
       _recheckTimers[p] = Timer(cooldown, () => _quietRecheck(p));
     }
@@ -112,6 +114,8 @@ void clearAllRouteCooldowns() {
   Api.selector.resetCooldowns();
   WebViewFetcher.i.clearCache();
   AdaptiveLoop.i.clearPenalties();
+  ArcticShiftClient.i.resetHealth();
+  UserAppOAuth.i.clearToken();
 }
 
 /// Resets every live and archive cooldown ("Try live again" / Settings / sign-in) and triggers live reload.
@@ -257,7 +261,7 @@ class Archive {
   static final Map<String, Future<void>> _gate = {};
 
   static const arcticTimeout = Duration(seconds: 12);
-  static const pullpushTimeout = Duration(seconds: 35);
+  static const pullpushTimeout = Duration(seconds: 8);
 
   @visibleForTesting
   static bool pacing = true;
@@ -570,8 +574,28 @@ class Archive {
     String? next;
     String srcTag = 'reddit';
 
+    // 0) User's own optional Reddit API app (Settings -> Advanced)
+    if (UserAppOAuth.i.isConfigured) {
+      try {
+        final j = await UserAppOAuth.i.getJson(
+          '/user/$name/submitted',
+          query: {'limit': '100', 'sort': 'new', 'after': ?pageAfter},
+          includeOver18: includeOver18,
+        );
+        final data = j['data'] as Map?;
+        if (data != null && data['children'] is List) {
+          rows = [for (final c in (data['children'] as List)) if (c is Map && c['kind'] == 't3') Map<String, dynamic>.from(c['data'])];
+          next = data['after'] as String?;
+          srcTag = 'reddit';
+          statuses.add(ProviderStatus(null, name: 'Your Reddit API app', count: rows.length));
+        }
+      } catch (e) {
+        statuses.add(ProviderStatus(null, name: 'Your Reddit API app', error: 'unavailable', detail: '$e'));
+      }
+    }
+
     // 1a) Signed-in OAuth (oauth.reddit.com with Bearer token_v2 + auto-refresh on 401/403)
-    if (RedditWebSession.i.signedIn) {
+    if (rows == null && RedditWebSession.i.signedIn) {
       try {
         final j = await RedditWebSession.i.getOAuthJson(
           '/user/$name/submitted',

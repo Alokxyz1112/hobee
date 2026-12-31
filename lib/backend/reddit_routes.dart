@@ -9,6 +9,9 @@ import '../web_session.dart';
 import 'http_client.dart';
 import 'local_archive.dart';
 import 'route_selector.dart';
+import 'arctic_shift.dart';
+import 'independent_archives.dart';
+import 'user_oauth.dart';
 import 'webview_fetcher.dart';
 
 List<Post> _postsFromListing(Map<String, dynamic> j) {
@@ -29,6 +32,35 @@ String? _afterFromListing(Map<String, dynamic> j) {
     return data['after'] as String;
   }
   return null;
+}
+
+/// 0. User's own optional Reddit "installed app" OAuth route (configured under Settings -> Advanced).
+class UserAppOAuthRoute extends RedditRoute {
+  @override
+  String get id => 'user_app_oauth';
+  @override
+  String get label => 'Your Reddit API app (OAuth)';
+
+  @override
+  bool canHandle(FeedRequest req) => UserAppOAuth.i.isConfigured;
+
+  @override
+  Future<RedditPageResult> fetchPage(FeedRequest req) async {
+    final path = req.source.startsWith('home') ? '/r/popular/hot' : req.path;
+    final j = await UserAppOAuth.i.getJson(
+      path,
+      query: {'limit': '100', 'after': ?req.after, ...req.query},
+      includeOver18: req.includeOver18,
+    );
+    final data = j['data'] as Map?;
+    final children = data?['children'] as List? ?? const [];
+    final posts = [
+      for (final c in children)
+        if (c is Map && c['kind'] == 't3' && c['data'] is Map)
+          Post.fromJson(Map<String, dynamic>.from(c['data'] as Map)),
+    ].whereType<Post>().toList();
+    return RedditPageResult(posts: posts, after: data?['after'] as String?, routeId: id);
+  }
 }
 
 /// 1. Signed-in OAuth route (oauth.reddit.com with Bearer token_v2 + auto-refresh).
@@ -287,7 +319,7 @@ class ArchiveFallbackRoute extends RedditRoute {
     final name = req.source.split('|')[0].substring(2);
     final hosts = <String>[
       if (LocalArchive.customArchiveHost.value.isNotEmpty) LocalArchive.customArchiveHost.value,
-      'api.pullpush.io',
+      if (!ArchiveHealth.isDown(ArchiveProvider.pullpush)) 'api.pullpush.io',
       if (!ArchiveHealth.isDown(ArchiveProvider.arcticShift)) ArchiveConfig.arcticShiftHost.value,
     ];
 
@@ -333,7 +365,66 @@ class ArchiveFallbackRoute extends RedditRoute {
 }
 
 /// Default live-first RouteSelector used across Hobee.
+/// 7b. Full Arctic Shift API route (auto-promoted when health probe detects recovery).
+class ArcticShiftRoute extends RedditRoute {
+  @override
+  String get id => 'arctic_shift';
+  @override
+  String get label => 'Arctic Shift API';
+  @override
+  bool get isArchive => true;
+
+  @override
+  bool canHandle(FeedRequest req) =>
+      !ArcticShiftClient.i.isDown &&
+      !ArchiveHealth.isDown(ArchiveProvider.arcticShift) &&
+      (req.source.startsWith('r/') || req.source.startsWith('u/'));
+
+  @override
+  Future<RedditPageResult> fetchPage(FeedRequest req) async {
+    final isUser = req.source.startsWith('u/');
+    final name = req.source.split('|')[0].substring(2);
+    final posts = await ArcticShiftClient.i.fetchPostModels(
+      subreddit: isUser ? null : name,
+      author: isUser ? name : null,
+      limit: 100,
+      over18: req.includeOver18 ? null : false,
+    );
+    if (posts.isEmpty) throw Exception('Arctic Shift returned no posts');
+    return RedditPageResult(posts: posts, after: null, routeId: id);
+  }
+}
+
+/// 8. Wayback Machine CDX fallback (rebuilds post listings when PullPush & Arctic Shift are down).
+class WaybackCdxRoute extends RedditRoute {
+  @override
+  String get id => 'wayback_cdx';
+  @override
+  String get label => 'Wayback Machine CDX';
+  @override
+  bool get isArchive => true;
+
+  @override
+  bool canHandle(FeedRequest req) =>
+      req.source.startsWith('r/') || req.source.startsWith('u/') || req.source.startsWith('home');
+
+  @override
+  Future<RedditPageResult> fetchPage(FeedRequest req) async {
+    final List<Post> posts;
+    if (req.source.startsWith('u/')) {
+      final user = req.source.split('|')[0].substring(2);
+      posts = await IndependentArchives.i.waybackUserPosts(user, limit: 50);
+    } else {
+      final sub = req.source.startsWith('home') ? 'popular' : req.source.split('|')[0].substring(2);
+      posts = await IndependentArchives.i.waybackSubredditPosts(sub, limit: 50);
+    }
+    if (posts.isEmpty) throw Exception('Wayback CDX returned no archived posts');
+    return RedditPageResult(posts: posts, after: null, routeId: id);
+  }
+}
+
 RouteSelector buildDefaultRouteSelector() => RouteSelector([
+      UserAppOAuthRoute(),
       SignedInOAuthRoute(),
       SignedInWwwRoute(),
       WebViewRedditRoute(),
@@ -341,5 +432,7 @@ RouteSelector buildDefaultRouteSelector() => RouteSelector([
       GuestOAuthRoute(),
       RedlibRoute(),
       RssRoute(),
+      ArcticShiftRoute(),
       ArchiveFallbackRoute(),
+      WaybackCdxRoute(),
     ]);
